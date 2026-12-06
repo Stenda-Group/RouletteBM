@@ -5,7 +5,8 @@
 // The targets are one to three people of the mission drawn at random: anyone, the mission's own
 // targets among the others, with no preference for them. Each one has a name (Requiem's
 // ActorIdentity: the game's own for a target the briefing names, else one drawn from the people
-// of the place, the same every time), which the contract and the marks on the screen show.
+// of the place, the same every time), which the contract shows. Instinct shows them in red, and
+// the mission's own targets no more (RequiemApi::InstinctTargets).
 //
 // The contract is drawn from its tab of Requiem's F9 menu, before the briefing, so that the
 // weapons it asks for can be brought; it is kept (contract.txt) until it is cleared or drawn
@@ -217,7 +218,6 @@ namespace
     struct Settings
     {
         int hud = 1;
-        int marks = 1;          // each target marked over his head
         int complications = 1;
         int disguises = 1;
         int targets = 0;        // 0: one to three at random; else that many
@@ -242,8 +242,6 @@ namespace
             const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
             if (key == "hud")
                 g_settings.hud = std::atoi(value.c_str()) != 0;
-            else if (key == "marks")
-                g_settings.marks = std::atoi(value.c_str()) != 0;
             else if (key == "complications")
                 g_settings.complications = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "disguises")
@@ -258,7 +256,6 @@ namespace
     void SaveSettings()
     {
         std::string text = "hud=" + std::to_string(g_settings.hud) + "\n";
-        text += "marks=" + std::to_string(g_settings.marks) + "\n";
         text += "complications=" + std::to_string(g_settings.complications) + "\n";
         text += "disguises=" + std::to_string(g_settings.disguises) + "\n";
         text += "targets=" + std::to_string(g_settings.targets) + "\n";
@@ -393,15 +390,7 @@ namespace
     bool g_tested = false;
     std::vector<RequiemActor> g_actors(512); // this frame's
 
-    // Where the contract's living targets stand, for the marks drawn over their heads (OnHud
-    // may only draw: the positions are taken in OnFrame).
-    struct Mark
-    {
-        float pos[3];
-        float distance;
-        std::string name;
-    };
-    std::vector<Mark> g_marks;
+    bool g_instinctChosen = false;          // Instinct shows the contract's targets
 
     // "M01\M01_main.gms" gives "M01".
     std::string MissionOfScene(const std::string& scene)
@@ -631,7 +620,6 @@ namespace
     void Clear()
     {
         g_contract = Contract{};
-        g_marks.clear();
         SaveContract();
         g_api->Log("contract cleared");
     }
@@ -716,7 +704,6 @@ namespace
         g_liveSaved.clear();
         g_lastRecord = 0;
         g_tested = false;
-        g_marks.clear();
         std::string text;
         if (!g_mission.empty() && ReadText(MissionFile(g_mission), text))
         {
@@ -734,10 +721,10 @@ namespace
 
     void OnMissionEnd()
     {
+        g_instinctChosen = false;
         g_mission.clear();
         g_missionStart = 0;
         g_contract.active = false;
-        g_marks.clear();
     }
 
     void OnFrame(float)
@@ -753,12 +740,19 @@ namespace
             Record();
         }
         if (!g_contract.active)
+        {
+            if (g_instinctChosen) // the contract cleared or drawn for another mission
+            {
+                g_api->InstinctTargets(nullptr, -1);
+                g_instinctChosen = false;
+            }
             return;
+        }
 
-        // Where the targets still to kill stand; the automated test (settings.ini, test=8 or
-        // test=8 kill) brings the first one before 47, or kills him.
+        // The targets still to kill, red in Instinct (and the mission's own targets no more); the
+        // automated test (settings.ini, test=8 or test=8 kill) brings the first one before 47, or kills him.
         const int count = ActorCount();
-        g_marks.clear();
+        std::vector<void*> living;
         const bool testNow = !g_tested && !g_settings.test.empty() &&
                              now - g_missionStart >= DWORD(std::atof(g_settings.test.c_str()) * 1000.f);
         for (const TargetRule& t : g_contract.targets)
@@ -775,9 +769,11 @@ namespace
                     g_api->Log("test: %s %s", t.name.c_str(), kill ? "killed" : "brought to 47");
                 }
                 if (t.status == Status::Pending && a.state != REQUIEM_DEAD)
-                    g_marks.push_back({{a.pos[0], a.pos[1], a.pos[2]}, a.distance, t.name});
+                    living.push_back(a.handle);
                 break;
             }
+        g_api->InstinctTargets(living.data(), int(living.size()));
+        g_instinctChosen = true;
 
         RequiemRating r;
         if (g_api->Rating(&r))
@@ -944,10 +940,8 @@ namespace
             g_api->MenuNote(("At the briefing, bring " + gear + ".").c_str());
         if (g_api->MenuCheckbox("Show the contract on the screen", &g_settings.hud))
             SaveSettings();
-        if (g_api->MenuCheckbox("Mark the targets over their heads", &g_settings.marks))
-            SaveSettings();
         g_api->MenuNote("Top right while its mission is played: each target, how and in what he must die, ticked "
-                        "off as it happens.");
+                        "off as it happens. Instinct shows the contract's targets in red, not the mission's.");
     }
 
     // ------------------------------------------------------------------ the HUD
@@ -1047,44 +1041,6 @@ namespace
         return (color & 0x00FFFFFFu) | (a << 24);
     }
 
-    // A mark over each target still to kill: a red chevron, his name and how far he is.
-    void DrawMarks(float alpha)
-    {
-        const float u = g_api->UiScale();
-        float screen[2] = {};
-        g_api->ScreenSize(screen);
-        const uint32_t red = WithAlpha(REQUIEM_RGBA(235, 41, 36, 255), alpha);
-        const uint32_t white = WithAlpha(REQUIEM_RGBA(247, 245, 240, 255), alpha);
-        const uint32_t muted = WithAlpha(REQUIEM_RGBA(184, 181, 178, 255), alpha);
-        const uint32_t shadow = REQUIEM_RGBA(0, 0, 0, int(160 * alpha));
-        for (const Mark& m : g_marks)
-        {
-            // Just over the head (the feet + 1.9 m).
-            const float head[3] = {m.pos[0], m.pos[1] + 190.f, m.pos[2]};
-            float at[2];
-            if (!g_api->WorldToScreen(head, at) || at[0] < 0.f || at[0] > screen[0] || at[1] > screen[1])
-                continue;
-            const float w = 7.f * u, h = 6.f * u;
-            const std::string name = Upper(m.name);
-            char away[32];
-            sprintf_s(away, "%.0f m", m.distance);
-            const float nameSize = 14.f * u, farSize = 12.f * u;
-            const float nameWidth = g_api->TextWidth(name.c_str(), nameSize, 0);
-            const float farWidth = g_api->TextWidth(away, farSize, 0);
-            // Someone close stands taller than the screen: his mark stays inside it, at the top.
-            const float above = h + 4.f * u + farSize * 1.15f + nameSize * 1.15f;
-            at[1] = std::max(at[1], above + 6.f * u);
-            g_api->DrawLine(at[0] - w, at[1] - h, at[0], at[1], red, 2.5f * u);
-            g_api->DrawLine(at[0], at[1], at[0] + w, at[1] - h, red, 2.5f * u);
-            float y = at[1] - above;
-            g_api->DrawString(at[0] - nameWidth * 0.5f + u, y + u, name.c_str(), nameSize, shadow, 0);
-            g_api->DrawString(at[0] - nameWidth * 0.5f, y, name.c_str(), nameSize, white, 0);
-            y += nameSize * 1.15f;
-            g_api->DrawString(at[0] - farWidth * 0.5f + u, y + u, away, farSize, shadow, 0);
-            g_api->DrawString(at[0] - farWidth * 0.5f, y, away, farSize, muted, 0);
-        }
-    }
-
     // Top right, under the compass, while the contract's mission is played: each target, how
     // and in what he must die, ticked off as it happens; then the complications.
     void OnHud(float seconds)
@@ -1095,11 +1051,9 @@ namespace
         shown = std::clamp(shown + (on ? seconds : -seconds) / 0.3f, 0.f, 1.f);
         if (shown <= 0.f || !c.valid)
             return;
-        const float alpha = 1.f - (1.f - shown) * (1.f - shown); // ease out
-        if (g_settings.marks)
-            DrawMarks(alpha);
         if (!g_settings.hud)
             return;
+        const float alpha = 1.f - (1.f - shown) * (1.f - shown); // ease out
 
         enum Icon { NONE, PENDING, DONE, FAILED };
         struct Line

@@ -15,7 +15,7 @@
 - 🎯 **A contract drawn at random** for one mission or any: one to three people of the mission, its own targets among the others with no preference, each one named; the way he must die (fiber wire, Silverballer, any pistol, shotgun, sniper rifle, poison, an accident…) and the clothes 47 must wear then.
 - ⚠️ **Complications** if you want them: Silent Assassin, only the targets, no bodies found, never spotted, no witnesses.
 - 📋 **Drawn before the briefing**, from its tab of the F9 menu, which tells the weapons to bring.
-- 👁️ **Followed live**: top right of the screen, each target ticked off as he dies, or crossed out with how he really died; a mark over each target's head.
+- 👁️ **Followed live**: top right of the screen, each target ticked off as he dies, or crossed out with how he really died; Instinct shows the contract's targets in red, not the mission's.
 - 🌍 Names and clothes in the game's own words and language; the rest in English, French, Spanish, Italian or Russian.
 - 💾 Kept until it is cleared or drawn again.
 
