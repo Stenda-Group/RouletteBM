@@ -1,7 +1,7 @@
 """Writes src/RouletteMissions.inc from what RouletteBM recorded while the missions were played.
 
 Each mission played with the mod leaves Requiem\\mods\\RouletteBM\\missions\\<mission>.txt in the
-game's folder: the level's targets and the suits its people would give 47. This script gathers
+game's folder: its people (who each one is) and the suits they would give 47. This script gathers
 them into the code, so that a contract can be drawn for a mission never played on this machine.
 
     python tools/roulette_missions.py [game folder]
@@ -38,23 +38,17 @@ def main():
         if recorded.exists():
             for line in recorded.read_text(encoding="utf-8").splitlines():
                 fields = line.split("\t")
-                if fields[0] == "disguise" and len(fields) > 1 and any(c in fields[1] for c in "/\\."):
-                    continue  # a file of the level, not clothes
-                if fields[0] in ("target", "disguise"):
+                if fields[0] == "disguise" and len(fields) > 2:
+                    if any(c in fields[1] for c in "/\\."):
+                        continue  # a file of the level, not clothes
+                    # The game's own name of the clothes is in the language it was recorded in:
+                    # each player's own recording gives his.
+                    data.append("\t".join(fields[:3] + [""]))
+                elif fields[0] == "person":
                     data.append(line)
-            labels = [line.split("\t")[2] for line in data if line.startswith("target\t")]
-            if len(set(labels)) < len(labels):
-                numbered, seen = [], {}
-                for line in data:
-                    fields = line.split("\t")
-                    if fields[0] == "target" and labels.count(fields[2]) > 1:
-                        seen[fields[2]] = seen.get(fields[2], 0) + 1
-                        fields[2] = f"{fields[2]} {seen[fields[2]]}"
-                    numbered.append("\t".join(fields))
-                data = numbered
-        targets = sum(1 for line in data if line.startswith("target\t"))
-        disguises = len(data) - targets
-        print(f"{mission} {title}: {targets} target(s), {disguises} disguise(s)"
+        people = sum(1 for line in data if line.startswith("person\t"))
+        disguises = len(data) - people
+        print(f"{mission} {title}: {people} people, {disguises} disguise(s)"
               + ("" if recorded.exists() else " (never recorded)"))
         lines.append(f"    {{{c_string(mission)}, {c_string(title)},")
         if data:

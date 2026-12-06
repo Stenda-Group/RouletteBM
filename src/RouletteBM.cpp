@@ -1,22 +1,27 @@
-// RouletteBM: a contract drawn at random for a mission of Hitman: Blood Money (how each target
-// must die, in which disguise, with which complications), followed live while the mission is
-// played. A Requiem mod: it talks to the game only through sdk/RequiemMod.h (version 3).
+// RouletteBM: a contract drawn at random for a mission of Hitman: Blood Money (who must die, how,
+// in which disguise, with which complications), followed live while the mission is played. A
+// Requiem mod: it talks to the game only through sdk/RequiemMod.h (version 3).
+//
+// The targets are one to three people of the mission drawn at random: anyone, the mission's own
+// targets among the others, with no preference for them. Each one has a name (Requiem's
+// ActorIdentity: the game's own for a target the briefing names, else one drawn from the people
+// of the place, the same every time), which the contract and the marks on the screen show.
 //
 // The contract is drawn from its tab of Requiem's F9 menu, before the briefing, so that the
 // weapons it asks for can be brought; it is kept (contract.txt) until it is cleared or drawn
 // again, and shown at the top right of the screen while its mission is played.
 //
-// What a mission holds (its targets and the clothes its people would give 47) is written into
-// the code (RouletteMissions.inc) and recorded again each time the mission is played
-// (missions\<mission>.txt in the mod's folder, which wins). tools/roulette_missions.py turns
-// the recordings into the code.
+// What a mission holds (its people and the clothes they would give 47) is written into the code
+// (RouletteMissions.inc) and recorded again each time the mission is played (missions\<mission>.txt
+// in the mod's folder, which wins). tools/roulette_missions.py turns the recordings into the code.
 //
 // Followed live:
 //  - a target's death: an accident, else the weapon the level recorded for him or the last
 //    one that harmed him (RequiemApi::ActorDeath), and whether 47 dealt it;
 //  - the clothes 47 wears at that moment (RequiemApi::HitmanSuit: every variant of a uniform
 //    counts);
-//  - the complications from the mission's counts (RequiemApi::Rating).
+//  - the complications: the mission's counts (RequiemApi::Rating), and for "only the targets"
+//    whom 47 killed (the contract's targets and the mission's own are allowed).
 #include "RequiemMod.h"
 
 #include <windows.h>
@@ -69,15 +74,17 @@ namespace
 
     struct TargetRule
     {
-        std::string path;            // the level's name of the target
-        std::string label;           // readable: "Don chilean"
+        std::string path;            // the level's name of the person
+        std::string name;            // who he is: "Manuel Delgado", "Pablo Peña"
         Method method = Method::FiberWire;
         std::string disguise;        // suit key ("ChileanGuard"), empty for 47's own suit
-        std::string disguiseLabel;   // readable: "Chilean guard"
+        std::string disguiseLabel;   // readable, for the menu: "Chilean guard"
+        std::string disguiseTitle;   // the game's own name, for the screen: "Garde" ("" unknown)
         Status status = Status::Pending;
         int usedMethod = -1;         // how he died, a Method, -1 unknown (or not dead yet)
         bool byOther = false;        // killed by someone else than 47
-        std::string usedDisguise;    // readable label of what 47 wore then, empty for his own suit
+        std::string usedDisguise;    // what 47 wore then, in the game's words if known; empty for his own suit
+        std::string usedDisguiseKey; // suit key of what 47 wore then, empty for his own suit
     };
 
     struct ComplicationRule
@@ -95,6 +102,7 @@ namespace
         std::vector<ComplicationRule> complications;
         bool active = false;         // its mission is being played
         bool complete = false;       // every target dead as asked
+        int strayKills = 0;          // people 47 killed who were neither its targets nor the mission's
     };
 
     const char* MethodName(Method method)
@@ -209,9 +217,11 @@ namespace
     struct Settings
     {
         int hud = 1;
+        int marks = 1;          // each target marked over his head
         int complications = 1;
         int disguises = 1;
-        std::string test;     // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in
+        int targets = 0;        // 0: one to three at random; else that many
+        std::string test;       // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in
     };
     Settings g_settings;
 
@@ -232,10 +242,14 @@ namespace
             const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
             if (key == "hud")
                 g_settings.hud = std::atoi(value.c_str()) != 0;
+            else if (key == "marks")
+                g_settings.marks = std::atoi(value.c_str()) != 0;
             else if (key == "complications")
                 g_settings.complications = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "disguises")
                 g_settings.disguises = std::atoi(value.c_str()) != 0;
+            else if (key == "targets")
+                g_settings.targets = std::clamp(std::atoi(value.c_str()), 0, 3);
             else if (key == "test")
                 g_settings.test = value;
         }
@@ -244,8 +258,10 @@ namespace
     void SaveSettings()
     {
         std::string text = "hud=" + std::to_string(g_settings.hud) + "\n";
+        text += "marks=" + std::to_string(g_settings.marks) + "\n";
         text += "complications=" + std::to_string(g_settings.complications) + "\n";
         text += "disguises=" + std::to_string(g_settings.disguises) + "\n";
+        text += "targets=" + std::to_string(g_settings.targets) + "\n";
         if (!g_settings.test.empty())
             text += "test=" + g_settings.test + "\n";
         WriteText(g_folder + L"\\settings.ini", text);
@@ -253,20 +269,24 @@ namespace
 
     // ------------------------------------------------------------------ what a mission holds
 
-    struct TargetData
+    struct PersonData
     {
-        std::string path, label;
+        std::string path;   // the level's name
+        std::string name;   // "Manuel Delgado"
+        std::string suit;   // the suit key of the clothes he would give 47, "" if none
+        int kind = REQUIEM_CIVILIAN;
+        bool fromGame = false; // the name is the game's own (a target the briefing names)
+        bool female = false;
     };
     struct DisguiseData
     {
-        std::string key, label;
-        std::set<std::string> wornBy; // targets wearing it (a target cannot die in his own clothes)
-        bool wornByOthers = true;     // someone else than a target wears it
+        std::string key, label; // "ChileanGuard", "Chilean guard"
+        std::string title;      // the game's own name for them, in the game's language ("" unknown)
     };
     struct MissionData
     {
         std::string id, title;
-        std::vector<TargetData> targets;
+        std::vector<PersonData> people;
         std::vector<DisguiseData> disguises;
     };
 
@@ -278,44 +298,46 @@ namespace
     };
 #include "RouletteMissions.inc"
 
-    // "target\t<path>\t<label>"
-    // "disguise\t<key>\t<label>\t<targets wearing it, comma-separated>\t<worn by others, 0/1>"
+    // "person\t<path>\t<name>\t<kind>\t<suit key>\t<flags: g the game's name, f a woman>"
+    // "disguise\t<key>\t<label>\t<title>"
+    // Files of the first versions (targets only) hold no "person" line: they are left for the code's.
     void Parse(const std::string& text, MissionData& m)
     {
         std::istringstream in(text);
         std::string line;
+        std::vector<DisguiseData> disguises;
         while (std::getline(in, line))
         {
             if (!line.empty() && line.back() == '\r')
                 line.pop_back();
             const auto f = Split(line, '\t');
-            if (f.size() >= 3 && f[0] == "target")
-                m.targets.push_back({f[1], f[2]});
-            else if (f.size() >= 3 && f[0] == "disguise")
+            if (f.size() >= 3 && f[0] == "person")
             {
-                DisguiseData d{f[1], f[2]};
-                if (f.size() >= 4)
-                    for (const std::string& t : Split(f[3], ','))
-                        if (!t.empty())
-                            d.wornBy.insert(t);
-                d.wornByOthers = f.size() < 5 || f[4] != "0";
-                m.disguises.push_back(d);
+                PersonData p;
+                p.path = f[1];
+                p.name = f[2];
+                p.kind = f.size() >= 4 ? std::atoi(f[3].c_str()) : REQUIEM_CIVILIAN;
+                p.suit = f.size() >= 5 ? f[4] : "";
+                const std::string flags = f.size() >= 6 ? f[5] : "";
+                p.fromGame = flags.find('g') != std::string::npos;
+                p.female = flags.find('f') != std::string::npos;
+                m.people.push_back(p);
             }
+            else if (f.size() >= 3 && f[0] == "disguise")
+                disguises.push_back({f[1], f[2], f.size() >= 4 ? f[3] : ""});
         }
+        if (!m.people.empty())
+            m.disguises = disguises;
     }
 
     std::string Serialise(const MissionData& m)
     {
         std::string text;
-        for (const TargetData& t : m.targets)
-            text += "target\t" + t.path + "\t" + t.label + "\n";
+        for (const PersonData& p : m.people)
+            text += "person\t" + p.path + "\t" + p.name + "\t" + std::to_string(p.kind) + "\t" + p.suit + "\t" +
+                    (p.fromGame ? "g" : "") + (p.female ? "f" : "") + "\n";
         for (const DisguiseData& d : m.disguises)
-        {
-            std::string worn;
-            for (const std::string& t : d.wornBy)
-                worn += (worn.empty() ? "" : ",") + t;
-            text += "disguise\t" + d.key + "\t" + d.label + "\t" + worn + "\t" + (d.wornByOthers ? "1" : "0") + "\n";
-        }
+            text += "disguise\t" + d.key + "\t" + d.label + "\t" + d.title + "\n";
         return text;
     }
 
@@ -336,13 +358,21 @@ namespace
         {
             MissionData recorded;
             Parse(text, recorded);
-            if (!recorded.targets.empty())
+            if (!recorded.people.empty())
             {
-                m.targets = recorded.targets;
+                m.people = recorded.people;
                 m.disguises = recorded.disguises;
             }
         }
-        return !m.targets.empty();
+        return !m.people.empty();
+    }
+
+    const DisguiseData* FindDisguise(const MissionData& m, const std::string& key)
+    {
+        for (const DisguiseData& d : m.disguises)
+            if (d.key == key)
+                return &d;
+        return nullptr;
     }
 
     struct MissionInfo
@@ -361,6 +391,17 @@ namespace
     std::string g_liveSaved;                 // as last written
     DWORD g_lastRecord = 0;
     bool g_tested = false;
+    std::vector<RequiemActor> g_actors(512); // this frame's
+
+    // Where the contract's living targets stand, for the marks drawn over their heads (OnHud
+    // may only draw: the positions are taken in OnFrame).
+    struct Mark
+    {
+        float pos[3];
+        float distance;
+        std::string name;
+    };
+    std::vector<Mark> g_marks;
 
     // "M01\M01_main.gms" gives "M01".
     std::string MissionOfScene(const std::string& scene)
@@ -415,28 +456,33 @@ namespace
         WriteText(path, text);
     }
 
-    std::string DisguiseLabel(const MissionData& m, const std::string& key)
+    // Names and clothes from what is known of the mission.
+    void Relabel(Contract& c, const MissionData& m)
     {
-        for (const DisguiseData& d : m.disguises)
-            if (d.key == key)
-                return d.label;
-        return key;
+        for (auto& t : c.targets)
+        {
+            if (t.name.empty())
+                t.name = t.path.substr(t.path.rfind('!') + 1);
+            for (const PersonData& p : m.people)
+                if (p.path == t.path && !p.name.empty())
+                    t.name = p.name;
+            if (const DisguiseData* d = t.disguise.empty() ? nullptr : FindDisguise(m, t.disguise))
+            {
+                t.disguiseLabel = d->label;
+                if (!d->title.empty())
+                    t.disguiseTitle = d->title;
+            }
+            else if (t.disguiseLabel.empty())
+                t.disguiseLabel = t.disguise;
+        }
     }
 
-    // Labels from what is known of the mission.
     void Label(Contract& c)
     {
         MissionData m;
         Load(c.mission, m);
         c.title = m.title;
-        for (auto& t : c.targets)
-        {
-            t.label = t.path.substr(t.path.rfind('!') + 1);
-            for (const TargetData& d : m.targets)
-                if (d.path == t.path)
-                    t.label = d.label;
-            t.disguiseLabel = t.disguise.empty() ? std::string() : DisguiseLabel(m, t.disguise);
-        }
+        Relabel(c, m);
     }
 
     void LoadContract()
@@ -489,14 +535,16 @@ namespace
             t.usedMethod = -1;
             t.byOther = false;
             t.usedDisguise.clear();
+            t.usedDisguiseKey.clear();
         }
         for (auto& x : c.complications)
             x.broken = false;
         c.complete = false;
+        c.strayKills = 0;
     }
 
-    // A new contract; mission empty: one at random.
-    bool Draw(const std::string& wanted, int complications, bool disguises)
+    // A new contract; mission empty: one at random. targets: 0 one to three at random.
+    bool Draw(const std::string& wanted, int complications, bool disguises, int targets)
     {
         std::string id = wanted;
         if (id.empty())
@@ -512,31 +560,48 @@ namespace
         Contract c;
         c.valid = true;
         c.mission = id;
-        for (const TargetData& t : m.targets)
+
+        // Anyone of the mission, its own targets with no preference; never two of the same name.
+        const int count = targets > 0 ? std::min(targets, 3) : std::uniform_int_distribution<int>(1, 3)(g_random);
+        std::vector<size_t> order(m.people.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::shuffle(order.begin(), order.end(), g_random);
+        std::set<std::string> names;
+        for (size_t i : order)
         {
+            if (int(c.targets.size()) >= count)
+                break;
+            const PersonData& p = m.people[i];
+            if (!p.name.empty() && !names.insert(p.name).second)
+                continue;
             TargetRule rule;
-            rule.path = t.path;
+            rule.path = p.path;
             rule.method = Method(std::uniform_int_distribution<int>(0, int(Method::Count) - 1)(g_random));
             if (disguises)
             {
-                // 47's own suit, or a disguise that does not only come from this target.
+                // 47's own suit, or clothes someone else than this target would give him.
                 std::vector<std::string> choices{""};
                 for (const DisguiseData& d : m.disguises)
-                    if (d.wornByOthers || d.wornBy.size() > 1 || !d.wornBy.count(t.path))
+                    if (std::any_of(m.people.begin(), m.people.end(),
+                                    [&](const PersonData& o) { return o.suit == d.key && o.path != p.path; }))
                         choices.push_back(d.key);
                 rule.disguise = choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g_random)];
             }
             c.targets.push_back(rule);
         }
+        if (c.targets.empty())
+            return false;
+
         // Complications: Silent Assassin covers all the others, so it comes alone.
         std::vector<int> pool;
         for (int i = 0; i < int(Complication::Count); ++i)
             pool.push_back(i);
         std::shuffle(pool.begin(), pool.end(), g_random);
-        const int count = std::clamp(complications, 0, 3);
+        const int wantedComplications = std::clamp(complications, 0, 3);
         for (int i : pool)
         {
-            if (int(c.complications.size()) >= count)
+            if (int(c.complications.size()) >= wantedComplications)
                 break;
             if (i == int(Complication::SilentAssassin) && !c.complications.empty())
                 continue;
@@ -547,12 +612,17 @@ namespace
         std::sort(c.complications.begin(), c.complications.end(),
                   [](const ComplicationRule& a, const ComplicationRule& b) { return a.what < b.what; });
         Label(c);
-        c.active = !g_mission.empty() && g_mission == id;
+        if (!g_mission.empty() && g_mission == id)
+        {
+            Relabel(c, g_live);
+            c.active = true;
+        }
         g_contract = c;
         SaveContract();
         std::string summary;
         for (const auto& t : c.targets)
-            summary += " [" + t.label + ": " + MethodName(t.method) + ", " + (t.disguise.empty() ? "own suit" : t.disguise) + "]";
+            summary += " [" + t.name + " (" + t.path + "): " + MethodName(t.method) + ", " +
+                       (t.disguise.empty() ? "own suit" : t.disguise) + "]";
         g_api->Log("contract drawn for %s:%s, %u complications", id.c_str(), summary.c_str(),
                    unsigned(c.complications.size()));
         return true;
@@ -561,13 +631,14 @@ namespace
     void Clear()
     {
         g_contract = Contract{};
+        g_marks.clear();
         SaveContract();
         g_api->Log("contract cleared");
     }
 
     // ------------------------------------------------------------------ recording a mission
 
-    // "Mr swing king (1)" gives "Mr swing king": the number only tells copies of a model apart.
+    // "Chilean guard (1)" gives "Chilean guard": the number only tells copies of a model apart.
     std::string Plain(std::string label)
     {
         const size_t open = label.rfind(" (");
@@ -577,47 +648,50 @@ namespace
         return label;
     }
 
-    // The targets (the level's own list) and every suit its people would give 47.
+    int ActorCount()
+    {
+        return std::clamp(g_api->Actors(g_actors.data(), int(g_actors.size())), 0, int(g_actors.size()));
+    }
+
+    // Everyone the mission shows (animals aside), who he is, and every suit its people would give 47.
     void Record()
     {
-        void* targets[6] = {};
-        const int targetCount = std::min(g_api->LevelTargets(targets, 6), 6);
-        if (targetCount <= 0)
-            return;
-        std::vector<RequiemActor> actors(512);
-        const int count = std::min(g_api->Actors(actors.data(), int(actors.size())), int(actors.size()));
+        const int count = ActorCount();
         MissionData m = g_live;
         m.id = g_mission;
         for (int i = 0; i < count; ++i)
         {
-            const RequiemActor& a = actors[i];
-            const bool target = std::find(targets, targets + targetCount, a.handle) != targets + targetCount;
-            if (target && std::none_of(m.targets.begin(), m.targets.end(), [&](const TargetData& t) { return t.path == a.path; }))
-                m.targets.push_back({a.path, Plain(a.label)});
+            const RequiemActor& a = g_actors[i];
+            if (a.kind == REQUIEM_ANIMAL || !a.path[0])
+                continue;
+            auto p = std::find_if(m.people.begin(), m.people.end(), [&](const PersonData& x) { return x.path == a.path; });
+            if (p == m.people.end())
+            {
+                if (a.state == REQUIEM_DEAD) // a body laid out by the level is no one to kill
+                    continue;
+                m.people.push_back({a.path});
+                p = m.people.end() - 1;
+            }
+            p->kind = a.kind;
+            RequiemIdentity who;
+            if (g_api->ActorIdentity(a.handle, &who) && who.name[0])
+            {
+                p->name = who.name;
+                p->fromGame = who.fromGame != 0;
+                p->female = who.female != 0;
+            }
             RequiemSuit suit;
             if (!g_api->ActorSuit(a.handle, &suit))
                 continue;
+            p->suit = suit.key;
             auto d = std::find_if(m.disguises.begin(), m.disguises.end(), [&](const DisguiseData& x) { return x.key == suit.key; });
             if (d == m.disguises.end())
             {
                 m.disguises.push_back({suit.key, Plain(suit.label)});
                 d = m.disguises.end() - 1;
-                d->wornByOthers = false;
             }
-            if (target)
-                d->wornBy.insert(a.path);
-            else
-                d->wornByOthers = true;
-        }
-        for (size_t i = 0; i < m.targets.size(); ++i)
-        {
-            std::vector<size_t> same;
-            for (size_t j = 0; j < m.targets.size(); ++j)
-                if (Plain(m.targets[j].label) == Plain(m.targets[i].label))
-                    same.push_back(j);
-            if (same.size() > 1)
-                for (size_t k = 0; k < same.size(); ++k)
-                    m.targets[same[k]].label = Plain(m.targets[same[k]].label) + " " + std::to_string(k + 1);
+            if (suit.title[0])
+                d->title = suit.title;
         }
         g_live = m;
         const std::string text = Serialise(m);
@@ -625,9 +699,11 @@ namespace
         {
             g_liveSaved = text;
             WriteText(MissionFile(g_mission), text);
-            g_api->Log("%s recorded, %u targets, %u disguises", g_mission.c_str(), unsigned(m.targets.size()),
+            g_api->Log("%s recorded, %u people, %u disguises", g_mission.c_str(), unsigned(m.people.size()),
                        unsigned(m.disguises.size()));
         }
+        if (g_contract.active)
+            Relabel(g_contract, g_live);
     }
 
     // ------------------------------------------------------------------ events
@@ -640,11 +716,13 @@ namespace
         g_liveSaved.clear();
         g_lastRecord = 0;
         g_tested = false;
+        g_marks.clear();
         std::string text;
         if (!g_mission.empty() && ReadText(MissionFile(g_mission), text))
         {
             Parse(text, g_live);
-            g_liveSaved = text;
+            if (!g_live.people.empty())
+                g_liveSaved = text;
         }
         g_contract.active = g_contract.valid && !g_mission.empty() && g_contract.mission == g_mission;
         if (g_contract.active)
@@ -659,6 +737,7 @@ namespace
         g_mission.clear();
         g_missionStart = 0;
         g_contract.active = false;
+        g_marks.clear();
     }
 
     void OnFrame(float)
@@ -673,32 +752,40 @@ namespace
             g_lastRecord = now;
             Record();
         }
-
-        // Automated tests (settings.ini, test=8 or test=8 kill): the first target brought before 47, or killed.
-        if (!g_tested && !g_settings.test.empty() && now - g_missionStart >= DWORD(std::atof(g_settings.test.c_str()) * 1000.f))
-        {
-            void* targets[6] = {};
-            if (g_api->LevelTargets(targets, 6) > 0)
-            {
-                g_tested = true;
-                const bool kill = g_settings.test.find("kill") != std::string::npos;
-                g_api->ActorAction(targets[0], kill ? REQUIEM_KILL : REQUIEM_BRING_TO_47);
-                g_api->Log("test: first target %s", kill ? "killed" : "brought to 47");
-            }
-        }
-
         if (!g_contract.active)
             return;
+
+        // Where the targets still to kill stand; the automated test (settings.ini, test=8 or
+        // test=8 kill) brings the first one before 47, or kills him.
+        const int count = ActorCount();
+        g_marks.clear();
+        const bool testNow = !g_tested && !g_settings.test.empty() &&
+                             now - g_missionStart >= DWORD(std::atof(g_settings.test.c_str()) * 1000.f);
+        for (const TargetRule& t : g_contract.targets)
+            for (int i = 0; i < count; ++i)
+            {
+                const RequiemActor& a = g_actors[i];
+                if (t.path != a.path)
+                    continue;
+                if (testNow && !g_tested && t.status == Status::Pending && a.state != REQUIEM_DEAD)
+                {
+                    g_tested = true;
+                    const bool kill = g_settings.test.find("kill") != std::string::npos;
+                    g_api->ActorAction(a.handle, kill ? REQUIEM_KILL : REQUIEM_BRING_TO_47);
+                    g_api->Log("test: %s %s", t.name.c_str(), kill ? "killed" : "brought to 47");
+                }
+                if (t.status == Status::Pending && a.state != REQUIEM_DEAD)
+                    g_marks.push_back({{a.pos[0], a.pos[1], a.pos[2]}, a.distance, t.name});
+                break;
+            }
+
         RequiemRating r;
         if (g_api->Rating(&r))
             for (auto& c : g_contract.complications)
                 switch (c.what)
                 {
                 case Complication::SilentAssassin: c.broken = !r.silentAssassin; break;
-                case Complication::OnlyTargets:
-                    c.broken = r.counts[REQUIEM_INNOCENTS_KILLED] + r.counts[REQUIEM_POLICE_KILLED] +
-                                   r.counts[REQUIEM_GUARDS_KILLED] > 0;
-                    break;
+                case Complication::OnlyTargets: c.broken = g_contract.strayKills > 0; break;
                 case Complication::NoBodiesFound: c.broken = r.counts[REQUIEM_BODIES_FOUND] > 0; break;
                 case Complication::NeverSpotted: c.broken = r.counts[REQUIEM_SPOTTED] > 0; break;
                 case Complication::NoWitnesses: c.broken = r.counts[REQUIEM_WITNESSES] > 0; break;
@@ -712,12 +799,16 @@ namespace
     {
         if (!g_contract.active || !actor)
             return;
+        RequiemDeath death;
+        const bool known = g_api->ActorDeath(actor->handle, &death) != 0;
+        bool target = false;
         for (TargetRule& t : g_contract.targets)
         {
-            if (t.path != actor->path || t.status != Status::Pending)
+            if (t.path != actor->path)
                 continue;
-            RequiemDeath death;
-            const bool known = g_api->ActorDeath(actor->handle, &death) != 0;
+            target = true;
+            if (t.status != Status::Pending)
+                continue;
             int method = -1;
             if (known)
                 method = death.accident ? int(Method::Accident) : MethodOfWeapon(death.weapon);
@@ -726,16 +817,30 @@ namespace
             const std::string worn = disguised ? suit.key : "";
             t.usedMethod = method;
             t.byOther = known && !death.accident && death.byHitman == 0;
-            t.usedDisguise = disguised ? DisguiseLabel(g_live, worn) : std::string();
-            if (disguised && t.usedDisguise == worn)
-                t.usedDisguise = suit.label;
+            t.usedDisguiseKey = worn;
+            t.usedDisguise.clear();
+            if (disguised)
+            {
+                const DisguiseData* d = FindDisguise(g_live, worn);
+                t.usedDisguise = suit.title[0] ? suit.title : d && !d->title.empty() ? d->title : suit.label;
+            }
             const bool wrongClothes = worn != t.disguise;
             t.status = !t.byOther && Satisfies(t.method, method) && !wrongClothes ? Status::Done : Status::Failed;
-            g_api->Log("%s died: accident %d, by 47 %d, weapon type %d -> %s, wearing \"%s\": %s", t.path.c_str(),
-                       known ? death.accident : -1, known ? death.byHitman : -1, known ? death.weaponType : -1,
-                       method >= 0 ? MethodName(Method(method)) : "unknown", worn.empty() ? "his own suit" : worn.c_str(),
-                       t.status == Status::Done ? "as asked" : "NOT as asked");
+            g_api->Log("%s (%s) died: accident %d, by 47 %d, weapon type %d -> %s, wearing \"%s\": %s", t.name.c_str(),
+                       t.path.c_str(), known ? death.accident : -1, known ? death.byHitman : -1,
+                       known ? death.weaponType : -1, method >= 0 ? MethodName(Method(method)) : "unknown",
+                       worn.empty() ? "his own suit" : worn.c_str(), t.status == Status::Done ? "as asked" : "NOT as asked");
         }
+        if (target || !known || death.byHitman != 1)
+            return;
+        // Someone else 47 killed: allowed if he is one of the mission's own targets.
+        RequiemIdentity who;
+        const bool missionTarget = actor->kind == REQUIEM_TARGET || actor->kind == REQUIEM_OPTIONAL_TARGET ||
+                                   (g_api->ActorIdentity(actor->handle, &who) && who.target > 0);
+        if (missionTarget)
+            return;
+        ++g_contract.strayKills;
+        g_api->Log("47 killed %s, who is not a target", actor->path);
     }
 
     // ------------------------------------------------------------------ the menu tab
@@ -751,7 +856,7 @@ namespace
 
         g_api->MenuSection("New contract");
         if (missions.empty())
-            g_api->MenuNote("No mission known yet: play one, and RouletteBM records its targets and disguises.");
+            g_api->MenuNote("No mission known yet: play one, and RouletteBM records its people and disguises.");
         else
         {
             if (missionIndex < 0)
@@ -766,6 +871,9 @@ namespace
             for (const MissionInfo& m : missions)
                 names.push_back(m.title.c_str());
             g_api->MenuCombo("Mission", &missionIndex, names.data(), int(names.size()));
+            static const char* const counts[] = {"1 to 3, at random", "1", "2", "3"};
+            if (g_api->MenuCombo("Targets", &g_settings.targets, counts, int(std::size(counts))))
+                SaveSettings();
             if (g_api->MenuSlider("Complications", &g_settings.complications, 0, 3))
                 SaveSettings();
             if (g_api->MenuCheckbox("Each target in a set disguise", &g_settings.disguises))
@@ -773,7 +881,7 @@ namespace
             g_api->MenuSpace();
             if (g_api->MenuButton(g_contract.valid ? "Draw again" : "Draw a contract", 1))
                 Draw(missionIndex > 0 ? missions[missionIndex - 1].id : std::string(), g_settings.complications,
-                     g_settings.disguises != 0);
+                     g_settings.disguises != 0, g_settings.targets);
             if (g_contract.valid)
             {
                 g_api->MenuSameLine();
@@ -783,8 +891,9 @@ namespace
         }
         if (!g_contract.valid)
         {
-            g_api->MenuNote("Draw it before the briefing, so as to bring the weapons it asks for. It is followed live "
-                            "once its mission starts, and kept until it is cleared or drawn again.");
+            g_api->MenuNote("The targets are people of the mission drawn at random, its own targets among the "
+                            "others. Draw it before the briefing, so as to bring the weapons it asks for. It is "
+                            "followed live once its mission starts, and kept until it is cleared or drawn again.");
             return;
         }
 
@@ -796,7 +905,7 @@ namespace
         for (const TargetRule& t : c.targets)
         {
             g_api->MenuSpace();
-            g_api->MenuText(t.label.c_str(), 0, 1);
+            g_api->MenuText(t.name.c_str(), 0, 1);
             if (t.status == Status::Done)
                 g_api->MenuPill("AS ASKED", GOOD);
             else if (t.status == Status::Failed)
@@ -835,8 +944,10 @@ namespace
             g_api->MenuNote(("At the briefing, bring " + gear + ".").c_str());
         if (g_api->MenuCheckbox("Show the contract on the screen", &g_settings.hud))
             SaveSettings();
-        g_api->MenuNote("Top right while its mission is played, in the language chosen in Requiem's launcher: each "
-                        "target, how and in what he must die, ticked off as it happens.");
+        if (g_api->MenuCheckbox("Mark the targets over their heads", &g_settings.marks))
+            SaveSettings();
+        g_api->MenuNote("Top right while its mission is played: each target, how and in what he must die, ticked "
+                        "off as it happens.");
     }
 
     // ------------------------------------------------------------------ the HUD
@@ -888,12 +999,46 @@ namespace
         return names[LanguageIndex()][std::clamp(which, 0, 4)];
     }
 
-    std::string UpperAscii(std::string s)
+    // Capitals in UTF-8, for the languages of the HUD and of the game's names: ASCII, the
+    // accented Latin letters (U+00E0 to U+00FE) and Cyrillic.
+    std::string Upper(std::string s)
     {
-        for (char& ch : s)
-            if (ch >= 'a' && ch <= 'z')
-                ch = char(ch - 'a' + 'A');
+        for (size_t i = 0; i < s.size(); ++i)
+        {
+            unsigned char& a = reinterpret_cast<unsigned char&>(s[i]);
+            if (a >= 'a' && a <= 'z')
+                a = static_cast<unsigned char>(a - 'a' + 'A');
+            else if (i + 1 < s.size())
+            {
+                unsigned char& b = reinterpret_cast<unsigned char&>(s[i + 1]);
+                if (a == 0xC3 && b >= 0xA0 && b <= 0xBE && b != 0xB7)
+                    b = static_cast<unsigned char>(b - 0x20); // à..þ -> À..Þ
+                else if (a == 0xD0 && b >= 0xB0 && b <= 0xBF)
+                    b = static_cast<unsigned char>(b - 0x20); // а..п -> А..П
+                else if (a == 0xD1 && b >= 0x80 && b <= 0x8F)
+                {
+                    a = 0xD0;
+                    b = static_cast<unsigned char>(b + 0x20); // р..я -> Р..Я
+                }
+                else if (a == 0xD1 && b == 0x91)
+                {
+                    a = 0xD0;
+                    b = 0x81; // ё -> Ё
+                }
+                if (a >= 0xC0)
+                    ++i;
+            }
+        }
         return s;
+    }
+
+    // Clothes as the game names them ("Garde"), else as RouletteBM reads their key; 47's own
+    // suit when there is none.
+    std::string SuitText(const std::string& key, const std::string& title, const std::string& label)
+    {
+        if (key.empty())
+            return Word(1);
+        return Upper(!title.empty() ? title : !label.empty() ? label : key);
     }
 
     uint32_t WithAlpha(uint32_t color, float alpha)
@@ -902,15 +1047,58 @@ namespace
         return (color & 0x00FFFFFFu) | (a << 24);
     }
 
+    // A mark over each target still to kill: a red chevron, his name and how far he is.
+    void DrawMarks(float alpha)
+    {
+        const float u = g_api->UiScale();
+        float screen[2] = {};
+        g_api->ScreenSize(screen);
+        const uint32_t red = WithAlpha(REQUIEM_RGBA(235, 41, 36, 255), alpha);
+        const uint32_t white = WithAlpha(REQUIEM_RGBA(247, 245, 240, 255), alpha);
+        const uint32_t muted = WithAlpha(REQUIEM_RGBA(184, 181, 178, 255), alpha);
+        const uint32_t shadow = REQUIEM_RGBA(0, 0, 0, int(160 * alpha));
+        for (const Mark& m : g_marks)
+        {
+            // Just over the head (the feet + 1.9 m).
+            const float head[3] = {m.pos[0], m.pos[1] + 190.f, m.pos[2]};
+            float at[2];
+            if (!g_api->WorldToScreen(head, at) || at[0] < 0.f || at[0] > screen[0] || at[1] > screen[1])
+                continue;
+            const float w = 7.f * u, h = 6.f * u;
+            const std::string name = Upper(m.name);
+            char away[32];
+            sprintf_s(away, "%.0f m", m.distance);
+            const float nameSize = 14.f * u, farSize = 12.f * u;
+            const float nameWidth = g_api->TextWidth(name.c_str(), nameSize, 0);
+            const float farWidth = g_api->TextWidth(away, farSize, 0);
+            // Someone close stands taller than the screen: his mark stays inside it, at the top.
+            const float above = h + 4.f * u + farSize * 1.15f + nameSize * 1.15f;
+            at[1] = std::max(at[1], above + 6.f * u);
+            g_api->DrawLine(at[0] - w, at[1] - h, at[0], at[1], red, 2.5f * u);
+            g_api->DrawLine(at[0], at[1], at[0] + w, at[1] - h, red, 2.5f * u);
+            float y = at[1] - above;
+            g_api->DrawString(at[0] - nameWidth * 0.5f + u, y + u, name.c_str(), nameSize, shadow, 0);
+            g_api->DrawString(at[0] - nameWidth * 0.5f, y, name.c_str(), nameSize, white, 0);
+            y += nameSize * 1.15f;
+            g_api->DrawString(at[0] - farWidth * 0.5f + u, y + u, away, farSize, shadow, 0);
+            g_api->DrawString(at[0] - farWidth * 0.5f, y, away, farSize, muted, 0);
+        }
+    }
+
     // Top right, under the compass, while the contract's mission is played: each target, how
     // and in what he must die, ticked off as it happens; then the complications.
     void OnHud(float seconds)
     {
         static float shown = 0.f;
         const Contract& c = g_contract;
-        const bool on = c.valid && c.active && g_settings.hud && g_api->HudShown();
+        const bool on = c.valid && c.active && g_api->HudShown();
         shown = std::clamp(shown + (on ? seconds : -seconds) / 0.3f, 0.f, 1.f);
         if (shown <= 0.f || !c.valid)
+            return;
+        const float alpha = 1.f - (1.f - shown) * (1.f - shown); // ease out
+        if (g_settings.marks)
+            DrawMarks(alpha);
+        if (!g_settings.hud)
             return;
 
         enum Icon { NONE, PENDING, DONE, FAILED };
@@ -932,13 +1120,13 @@ namespace
         for (const TargetRule& t : c.targets)
         {
             const Icon icon = t.status == Status::Done ? DONE : t.status == Status::Failed ? FAILED : PENDING;
-            lines.push_back({UpperAscii(t.label), 17.f, white, icon, 7.f});
-            const std::string wear = t.disguise.empty() ? Word(1) : UpperAscii(t.disguiseLabel);
+            lines.push_back({Upper(t.name), 17.f, white, icon, 7.f});
+            const std::string wear = SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel);
             lines.push_back({std::string(MethodText(t.method)) + "  \xC2\xB7  " + wear, 14.f, muted, NONE, 1.f});
             if (t.status == Status::Failed)
             {
                 const std::string how = t.usedMethod >= 0 ? MethodText(Method(t.usedMethod)) : Word(4);
-                const std::string worn = t.usedDisguise.empty() ? Word(1) : UpperAscii(t.usedDisguise);
+                const std::string worn = SuitText(t.usedDisguiseKey, t.usedDisguise, "");
                 lines.push_back({"\xE2\x86\x92 " + how + "  \xC2\xB7  " + worn, 14.f, red, NONE, 1.f});
             }
         }
@@ -947,7 +1135,6 @@ namespace
                              c.complications[i].broken ? FAILED : DONE, i == 0 ? 9.f : 3.f});
 
         const float u = g_api->UiScale();
-        const float alpha = 1.f - (1.f - shown) * (1.f - shown); // ease out
         const float icon = 13.f * u, pad = 12.f * u, indent = icon + 8.f * u;
         float width = 0.f, height = pad;
         for (const Line& l : lines)
@@ -1002,7 +1189,7 @@ namespace
 
 REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, RequiemEvents* events)
 {
-    if (api->version < 3) // the drawing, the menu tab, clothes and deaths came with version 3
+    if (api->version < 3) // the drawing, the menu tab, clothes, deaths and identities came with version 3
         return 0;
     g_api = api;
     strcpy_s(info->name, sizeof(info->name), "Roulette");

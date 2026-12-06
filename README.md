@@ -12,10 +12,11 @@
 
 ## What it does
 
-- 🎯 **A contract drawn at random** for one mission or any: for each target, the way he must die (fiber wire, Silverballer, any pistol, shotgun, sniper rifle, poison, an accident…) and the clothes 47 must wear then.
+- 🎯 **A contract drawn at random** for one mission or any: one to three people of the mission, its own targets among the others with no preference, each one named; the way he must die (fiber wire, Silverballer, any pistol, shotgun, sniper rifle, poison, an accident…) and the clothes 47 must wear then.
 - ⚠️ **Complications** if you want them: Silent Assassin, only the targets, no bodies found, never spotted, no witnesses.
 - 📋 **Drawn before the briefing**, from its tab of the F9 menu, which tells the weapons to bring.
-- 👁️ **Followed live**: top right of the screen, each target ticked off as he dies, or crossed out with how he really died; in English, French, Spanish, Italian or Russian.
+- 👁️ **Followed live**: top right of the screen, each target ticked off as he dies, or crossed out with how he really died; a mark over each target's head.
+- 🌍 Names and clothes in the game's own words and language; the rest in English, French, Spanish, Italian or Russian.
 - 💾 Kept until it is cleared or drawn again.
 
 ## Install
@@ -26,4 +27,4 @@ RouletteBM is a [Requiem](https://github.com/Stenda-Group/Requiem) mod: install 
 
 Visual Studio 2022 (C++, x86), then `tools\build.cmd --install`. The mod only talks to the game through Requiem's SDK, [`sdk/RequiemMod.h`](sdk/RequiemMod.h).
 
-What each mission holds (targets, clothes) is recorded by the mod while the mission is played; `tools/roulette_missions.py` writes those recordings into `src/RouletteMissions.inc`.
+What each mission holds (its people, the clothes they would give 47) is recorded by the mod while the mission is played; `tools/roulette_missions.py` writes those recordings into `src/RouletteMissions.inc`.
