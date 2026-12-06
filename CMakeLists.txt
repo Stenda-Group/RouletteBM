@@ -1,7 +1,8 @@
 # RouletteBM - a Requiem mod for Hitman: Blood Money: contracts drawn at random.
 #
 # One 32-bit DLL, RouletteBM.dll, loaded by Requiem from <game>\Requiem\mods. It talks to the
-# game only through Requiem's SDK (sdk/RequiemMod.h). Build with Visual Studio's x86
+# game only through Requiem's SDK (sdk/RequiemMod.h); its sheet is a page (ui/) shown by WebView2,
+# whose SDK tools/get_webview2.ps1 fetches once. Build with Visual Studio's x86
 # environment: tools\build.cmd takes care of it.
 cmake_minimum_required(VERSION 3.20)
 project(RouletteBM CXX)
@@ -20,10 +21,18 @@ file(STRINGS "${CMAKE_SOURCE_DIR}/VERSION" ROULETTE_VERSION LIMIT_COUNT 1)
 string(STRIP "${ROULETTE_VERSION}" ROULETTE_VERSION)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/VERSION")
 
-add_library(RouletteBM SHARED src/RouletteBM.cpp)
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/sdk/webview2/include/WebView2.h")
+    message(FATAL_ERROR "The WebView2 SDK is missing: run tools/get_webview2.ps1 once.")
+endif()
+
+add_library(RouletteBM SHARED src/RouletteBM.cpp src/Window.cpp)
 target_compile_definitions(RouletteBM PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
                            ROULETTE_VERSION="${ROULETTE_VERSION}")
 target_compile_options(RouletteBM PRIVATE /utf-8 /permissive- /W3)
-target_include_directories(RouletteBM PRIVATE sdk)
+target_include_directories(RouletteBM PRIVATE sdk sdk/webview2/include)
+target_link_libraries(RouletteBM PRIVATE "${CMAKE_SOURCE_DIR}/sdk/webview2/x86/WebView2LoaderStatic.lib"
+                      dcomp urlmon shell32 user32 ole32 advapi32 version)
 
 install(TARGETS RouletteBM RUNTIME DESTINATION "${GAME_INSTALL_PATH}/Requiem/mods")
+# The sheet's page, beside the mod's own files (settings, contract, recordings).
+install(DIRECTORY ui/ DESTINATION "${GAME_INSTALL_PATH}/Requiem/mods/RouletteBM/ui")

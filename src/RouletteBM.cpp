@@ -8,9 +8,15 @@
 // of the place, the same every time), which the contract shows. Instinct shows them in red, and
 // the mission's own targets no more (RequiemApi::InstinctTargets).
 //
-// The contract is drawn from its tab of Requiem's F9 menu, before the briefing, so that the
-// weapons it asks for can be brought; it is kept (contract.txt) until it is cleared or drawn
-// again, and shown at the top right of the screen while its mission is played.
+// The contract is drawn on the roulette's sheet (Window.cpp, ui\), opened by the "Roulette"
+// button the mod adds to the game's main menu (RequiemApi::MainMenuButton) or from its tab of
+// Requiem's F9 menu: a mode, the draw rolling live, then accept, reroll or refuse. It is drawn
+// before the briefing, so that the weapons it asks for can be brought; it is kept (contract.txt)
+// until refused or drawn again, and shown at the top right of the screen while its mission is
+// played. A contract code gives the same contract to someone else.
+//
+// Threads: the game's (events) and the sheet's (its intents, its state) share everything below
+// under g_lock.
 //
 // What a mission holds (its people and the clothes they would give 47) is written into the code
 // (RouletteMissions.inc) and recorded again each time the mission is played (missions\<mission>.txt
@@ -24,15 +30,19 @@
 //  - the complications: the mission's counts (RequiemApi::Rating), and for "only the targets"
 //    whom 47 killed (the contract's targets and the mission's own are allowed).
 #include "RequiemMod.h"
+#include "Window.h"
 
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
@@ -78,7 +88,9 @@ namespace
         std::string path;            // the level's name of the person
         std::string name;            // who he is: "Manuel Delgado", "Pablo Peña"
         Method method = Method::FiberWire;
+        bool anyMethod = false;      // no method asked (Freestyle)
         std::string disguise;        // suit key ("ChileanGuard"), empty for 47's own suit
+        bool anyDisguise = false;    // no clothes asked (Freestyle)
         std::string disguiseLabel;   // readable, for the menu: "Chilean guard"
         std::string disguiseTitle;   // the game's own name, for the screen: "Garde" ("" unknown)
         Status status = Status::Pending;
@@ -99,6 +111,8 @@ namespace
         bool valid = false;
         std::string mission;         // "M01"
         std::string title;           // "A Vintage Year"
+        std::string mode;            // "assassin", "purist", "freestyle"
+        bool accepted = false;       // accepted on the sheet: only then followed
         std::vector<TargetRule> targets;
         std::vector<ComplicationRule> complications;
         bool active = false;         // its mission is being played
@@ -155,6 +169,42 @@ namespace
         case REQUIEM_WEAPON_EXPLOSIVE: return int(Method::Explosive);
         default: return -1;
         }
+    }
+
+    // The method's key for the sheet, and its family: accidents, poisons, firearms, explosives, melee.
+    const char* MethodKey(Method m)
+    {
+        static const char* const keys[] = {"fiber_wire", "silverballer", "pistol", "smg", "shotgun", "assault_rifle",
+                                           "sniper", "melee", "poison", "accident", "explosive"};
+        return int(m) >= 0 && int(m) < int(std::size(keys)) ? keys[int(m)] : "";
+    }
+
+    constexpr int FAMILY_COUNT = 5;
+    const char* const FAMILY_KEYS[FAMILY_COUNT] = {"accidents", "poisons", "firearms", "explosives", "melee"};
+
+    int FamilyOf(Method m)
+    {
+        switch (m)
+        {
+        case Method::Accident: return 0;
+        case Method::Poison: return 1;
+        case Method::Explosive: return 3;
+        case Method::FiberWire:
+        case Method::Melee: return 4;
+        default: return 2;
+        }
+    }
+
+    // A quiet method, for the Purist mode: nothing heard, nothing that shoots.
+    bool Quiet(Method m)
+    {
+        return m == Method::FiberWire || m == Method::Melee || m == Method::Poison || m == Method::Accident;
+    }
+
+    const char* ComplicationKey(Complication c)
+    {
+        static const char* const keys[] = {"silent_assassin", "only_targets", "no_bodies", "never_spotted", "no_witnesses"};
+        return int(c) >= 0 && int(c) < int(std::size(keys)) ? keys[int(c)] : "";
     }
 
     // A pistol of any kind satisfies "any pistol", the Silverballer included.
@@ -214,16 +264,28 @@ namespace
         return parts;
     }
 
-    // The mod's settings (settings.ini): the menu's choices, the HUD, the automated test.
+    // The mod's settings (settings.ini): the sheet's choices, the HUD, the automated test.
     struct Settings
     {
         int hud = 1;
-        int complications = 1;
-        int disguises = 1;
-        int targets = 0;        // 0: one to three at random; else that many
+        int sounds = 1;
+        std::string mode = "assassin";  // "assassin", "purist", "freestyle"
+        std::string language = "game";  // "game" or en, fr, es, it, ru: the sheet's and the HUD's
+        int targetsMin = 1, targetsMax = 3;
+        int complications = 1;          // at most
+        int families[FAMILY_COUNT] = {1, 1, 1, 1, 1}; // Freestyle
+        int setMethod = 1, setDisguise = 1;           // Freestyle
+        int gameTargets = 0;            // only the mission's own targets
+        std::set<std::string> missionsOff; // missions the draw leaves out
         std::string test;       // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in
     };
     Settings g_settings;
+
+    std::recursive_mutex g_lock;  // the game's thread and the sheet's
+    std::string g_gameLanguage = "en"; // read on the game's thread
+    Window g_window;
+    int g_draws = 0;               // contracts drawn: tells the sheet to animate
+    std::string g_codeError;       // the last code loaded that was refused
 
     void LoadSettings()
     {
@@ -240,25 +302,62 @@ namespace
             if (eq == std::string::npos)
                 continue;
             const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+            const int number = std::atoi(value.c_str());
+            Settings& s = g_settings;
             if (key == "hud")
-                g_settings.hud = std::atoi(value.c_str()) != 0;
+                s.hud = number != 0;
+            else if (key == "sounds")
+                s.sounds = number != 0;
+            else if (key == "mode" && (value == "assassin" || value == "purist" || value == "freestyle"))
+                s.mode = value;
+            else if (key == "language" &&
+                     (value == "game" || value == "en" || value == "fr" || value == "es" || value == "it" || value == "ru"))
+                s.language = value;
+            else if (key == "targets_min")
+                s.targetsMin = std::clamp(number, 1, 3);
+            else if (key == "targets_max")
+                s.targetsMax = std::clamp(number, 1, 3);
             else if (key == "complications")
-                g_settings.complications = std::clamp(std::atoi(value.c_str()), 0, 3);
-            else if (key == "disguises")
-                g_settings.disguises = std::atoi(value.c_str()) != 0;
-            else if (key == "targets")
-                g_settings.targets = std::clamp(std::atoi(value.c_str()), 0, 3);
+                s.complications = std::clamp(number, 0, 3);
+            else if (key == "families")
+                for (int i = 0; i < FAMILY_COUNT && i < int(value.size()); ++i)
+                    s.families[i] = value[i] == '1';
+            else if (key == "set_method")
+                s.setMethod = number != 0;
+            else if (key == "set_disguise")
+                s.setDisguise = number != 0;
+            else if (key == "game_targets")
+                s.gameTargets = number != 0;
+            else if (key == "missions_off")
+                for (const std::string& id : Split(value, ','))
+                    if (!id.empty())
+                        s.missionsOff.insert(id);
             else if (key == "test")
-                g_settings.test = value;
+                s.test = value;
         }
+        g_settings.targetsMax = std::max(g_settings.targetsMax, g_settings.targetsMin);
     }
 
     void SaveSettings()
     {
-        std::string text = "hud=" + std::to_string(g_settings.hud) + "\n";
-        text += "complications=" + std::to_string(g_settings.complications) + "\n";
-        text += "disguises=" + std::to_string(g_settings.disguises) + "\n";
-        text += "targets=" + std::to_string(g_settings.targets) + "\n";
+        const Settings& s = g_settings;
+        std::string families, off;
+        for (int f : s.families)
+            families += f ? '1' : '0';
+        for (const std::string& id : s.missionsOff)
+            off += (off.empty() ? "" : ",") + id;
+        std::string text = "hud=" + std::to_string(s.hud) + "\n";
+        text += "sounds=" + std::to_string(s.sounds) + "\n";
+        text += "mode=" + s.mode + "\n";
+        text += "language=" + s.language + "\n";
+        text += "targets_min=" + std::to_string(s.targetsMin) + "\n";
+        text += "targets_max=" + std::to_string(s.targetsMax) + "\n";
+        text += "complications=" + std::to_string(s.complications) + "\n";
+        text += "families=" + families + "\n";
+        text += "set_method=" + std::to_string(s.setMethod) + "\n";
+        text += "set_disguise=" + std::to_string(s.setDisguise) + "\n";
+        text += "game_targets=" + std::to_string(s.gameTargets) + "\n";
+        text += "missions_off=" + off + "\n";
         if (!g_settings.test.empty())
             text += "test=" + g_settings.test + "\n";
         WriteText(g_folder + L"\\settings.ini", text);
@@ -438,10 +537,14 @@ namespace
             return;
         }
         std::string text = "mission\t" + g_contract.mission + "\n";
+        text += "mode\t" + g_contract.mode + "\n";
+        text += "accepted\t" + std::string(g_contract.accepted ? "1" : "0") + "\n";
         for (const auto& c : g_contract.complications)
             text += "complication\t" + std::to_string(int(c.what)) + "\n";
+        // Method -1: any; clothes "*": any.
         for (const auto& t : g_contract.targets)
-            text += "target\t" + t.path + "\t" + std::to_string(int(t.method)) + "\t" + t.disguise + "\n";
+            text += "target\t" + t.path + "\t" + std::to_string(t.anyMethod ? -1 : int(t.method)) + "\t" +
+                    (t.anyDisguise ? "*" : t.disguise) + "\n";
         WriteText(path, text);
     }
 
@@ -489,6 +592,10 @@ namespace
             const auto f = Split(line, '\t');
             if (f.size() >= 2 && f[0] == "mission")
                 c.mission = f[1];
+            else if (f.size() >= 2 && f[0] == "mode")
+                c.mode = f[1];
+            else if (f.size() >= 2 && f[0] == "accepted")
+                c.accepted = f[1] == "1";
             else if (f.size() >= 2 && f[0] == "complication")
             {
                 const int what = std::atoi(f[1].c_str());
@@ -498,17 +605,26 @@ namespace
             else if (f.size() >= 3 && f[0] == "target")
             {
                 const int method = std::atoi(f[2].c_str());
-                if (method < 0 || method >= int(Method::Count))
+                if (method < -1 || method >= int(Method::Count))
                     continue;
                 TargetRule t;
                 t.path = f[1];
-                t.method = Method(method);
+                t.anyMethod = method < 0;
+                t.method = t.anyMethod ? Method::FiberWire : Method(method);
                 t.disguise = f.size() >= 4 ? f[3] : "";
+                t.anyDisguise = t.disguise == "*";
+                if (t.anyDisguise)
+                    t.disguise.clear();
                 c.targets.push_back(t);
             }
         }
         if (c.mission.empty() || c.targets.empty())
             return;
+        if (c.mode.empty()) // a contract of the first versions, drawn from the F9 menu
+        {
+            c.mode = "assassin";
+            c.accepted = true;
+        }
         c.valid = true;
         Label(c);
         g_contract = c;
@@ -532,26 +648,74 @@ namespace
         c.strayKills = 0;
     }
 
-    // A new contract; mission empty: one at random. targets: 0 one to three at random.
-    bool Draw(const std::string& wanted, int complications, bool disguises, int targets)
+    // Missions the draw may pick: known (recorded or written in the code), not left out.
+    std::vector<MissionInfo> DrawableMissions()
     {
-        std::string id = wanted;
-        if (id.empty())
+        std::vector<MissionInfo> list;
+        for (const MissionInfo& m : Missions())
+            if (!g_settings.missionsOff.count(m.id))
+                list.push_back(m);
+        return list;
+    }
+
+    bool IsMissionTarget(const PersonData& p)
+    {
+        return p.kind == REQUIEM_TARGET || p.kind == REQUIEM_OPTIONAL_TARGET || p.fromGame;
+    }
+
+    // Clothes for a target: 47's own suit, or clothes someone else than him would give 47.
+    std::string DrawDisguise(const MissionData& m, const PersonData& p)
+    {
+        std::vector<std::string> choices{""};
+        for (const DisguiseData& d : m.disguises)
+            if (std::any_of(m.people.begin(), m.people.end(),
+                            [&](const PersonData& o) { return o.suit == d.key && o.path != p.path; }))
+                choices.push_back(d.key);
+        return choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g_random)];
+    }
+
+    // The methods the mode allows: all of them (Assassin), the quiet ones (Purist), those of the
+    // families ticked (Freestyle).
+    std::vector<Method> AllowedMethods(const std::string& mode)
+    {
+        std::vector<Method> methods;
+        for (int i = 0; i < int(Method::Count); ++i)
         {
-            const auto list = Missions();
-            if (list.empty())
-                return false;
-            id = list[std::uniform_int_distribution<size_t>(0, list.size() - 1)(g_random)].id;
+            const Method x = Method(i);
+            if (mode == "purist" && !Quiet(x))
+                continue;
+            if (mode == "freestyle" && !g_settings.families[FamilyOf(x)])
+                continue;
+            methods.push_back(x);
         }
+        return methods;
+    }
+
+    // A new contract, by the settings' mode: a mission at random, one to three of its people (its
+    // own targets among them, with no preference), a method and clothes for each, complications.
+    bool Draw()
+    {
+        const Settings& s = g_settings;
+        const auto list = DrawableMissions();
+        if (list.empty())
+            return false;
+        const std::string id = list[std::uniform_int_distribution<size_t>(0, list.size() - 1)(g_random)].id;
         MissionData m;
         if (!Load(id, m))
             return false;
+        const bool purist = s.mode == "purist", freestyle = s.mode == "freestyle";
         Contract c;
         c.valid = true;
         c.mission = id;
+        c.mode = s.mode;
 
-        // Anyone of the mission, its own targets with no preference; never two of the same name.
-        const int count = targets > 0 ? std::min(targets, 3) : std::uniform_int_distribution<int>(1, 3)(g_random);
+        const std::vector<Method> methods = AllowedMethods(s.mode);
+        const bool setMethod = !methods.empty() && (!freestyle || s.setMethod);
+        const bool setDisguise = !freestyle || s.setDisguise;
+
+        // Never two of the same name; only the mission's own targets if asked.
+        const int low = std::min(s.targetsMin, s.targetsMax), high = std::max(s.targetsMin, s.targetsMax);
+        const int count = std::uniform_int_distribution<int>(low, high)(g_random);
         std::vector<size_t> order(m.people.size());
         for (size_t i = 0; i < order.size(); ++i)
             order[i] = i;
@@ -562,59 +726,77 @@ namespace
             if (int(c.targets.size()) >= count)
                 break;
             const PersonData& p = m.people[i];
+            if (s.gameTargets && !IsMissionTarget(p))
+                continue;
             if (!p.name.empty() && !names.insert(p.name).second)
                 continue;
             TargetRule rule;
             rule.path = p.path;
-            rule.method = Method(std::uniform_int_distribution<int>(0, int(Method::Count) - 1)(g_random));
-            if (disguises)
-            {
-                // 47's own suit, or clothes someone else than this target would give him.
-                std::vector<std::string> choices{""};
-                for (const DisguiseData& d : m.disguises)
-                    if (std::any_of(m.people.begin(), m.people.end(),
-                                    [&](const PersonData& o) { return o.suit == d.key && o.path != p.path; }))
-                        choices.push_back(d.key);
-                rule.disguise = choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g_random)];
-            }
+            rule.anyMethod = !setMethod;
+            if (setMethod)
+                rule.method = methods[std::uniform_int_distribution<size_t>(0, methods.size() - 1)(g_random)];
+            rule.anyDisguise = !setDisguise;
+            if (setDisguise)
+                rule.disguise = DrawDisguise(m, p);
             c.targets.push_back(rule);
         }
         if (c.targets.empty())
             return false;
 
-        // Complications: Silent Assassin covers all the others, so it comes alone.
-        std::vector<int> pool;
-        for (int i = 0; i < int(Complication::Count); ++i)
-            pool.push_back(i);
-        std::shuffle(pool.begin(), pool.end(), g_random);
-        const int wantedComplications = std::clamp(complications, 0, 3);
-        for (int i : pool)
+        // Complications: Silent Assassin covers all the others, so it comes alone. Purist: it,
+        // always; Assassin: one at most.
+        if (purist)
+            c.complications.push_back({Complication::SilentAssassin});
+        else
         {
-            if (int(c.complications.size()) >= wantedComplications)
-                break;
-            if (i == int(Complication::SilentAssassin) && !c.complications.empty())
-                continue;
-            c.complications.push_back({Complication(i)});
-            if (i == int(Complication::SilentAssassin))
-                break;
+            std::vector<int> pool;
+            for (int i = 0; i < int(Complication::Count); ++i)
+                pool.push_back(i);
+            std::shuffle(pool.begin(), pool.end(), g_random);
+            const int wanted = std::clamp(s.mode == "assassin" ? std::min(s.complications, 1) : s.complications, 0, 3);
+            for (int i : pool)
+            {
+                if (int(c.complications.size()) >= wanted)
+                    break;
+                if (i == int(Complication::SilentAssassin) && !c.complications.empty())
+                    continue;
+                c.complications.push_back({Complication(i)});
+                if (i == int(Complication::SilentAssassin))
+                    break;
+            }
+            std::sort(c.complications.begin(), c.complications.end(),
+                      [](const ComplicationRule& a, const ComplicationRule& b) { return a.what < b.what; });
         }
-        std::sort(c.complications.begin(), c.complications.end(),
-                  [](const ComplicationRule& a, const ComplicationRule& b) { return a.what < b.what; });
         Label(c);
         if (!g_mission.empty() && g_mission == id)
-        {
             Relabel(c, g_live);
-            c.active = true;
-        }
         g_contract = c;
+        ++g_draws;
+        g_codeError.clear();
         SaveContract();
         std::string summary;
         for (const auto& t : c.targets)
-            summary += " [" + t.name + " (" + t.path + "): " + MethodName(t.method) + ", " +
-                       (t.disguise.empty() ? "own suit" : t.disguise) + "]";
-        g_api->Log("contract drawn for %s:%s, %u complications", id.c_str(), summary.c_str(),
+            summary += " [" + t.name + " (" + t.path + "): " + (t.anyMethod ? "any method" : MethodName(t.method)) +
+                       ", " + (t.anyDisguise ? "any clothes" : t.disguise.empty() ? "own suit" : t.disguise) + "]";
+        g_api->Log("contract drawn (%s) for %s:%s, %u complications", c.mode.c_str(), id.c_str(), summary.c_str(),
                    unsigned(c.complications.size()));
         return true;
+    }
+
+    // Accepted: followed from now on, and at once if its mission is being played.
+    void Accept()
+    {
+        if (!g_contract.valid || g_contract.accepted)
+            return;
+        g_contract.accepted = true;
+        if (!g_mission.empty() && g_contract.mission == g_mission)
+        {
+            Restart(g_contract);
+            Relabel(g_contract, g_live);
+            g_contract.active = true;
+        }
+        SaveContract();
+        g_api->Log("contract accepted");
     }
 
     void Clear()
@@ -711,7 +893,7 @@ namespace
             if (!g_live.people.empty())
                 g_liveSaved = text;
         }
-        g_contract.active = g_contract.valid && !g_mission.empty() && g_contract.mission == g_mission;
+        g_contract.active = g_contract.valid && g_contract.accepted && !g_mission.empty() && g_contract.mission == g_mission;
         if (g_contract.active)
         {
             Restart(g_contract);
@@ -820,8 +1002,9 @@ namespace
                 const DisguiseData* d = FindDisguise(g_live, worn);
                 t.usedDisguise = suit.title[0] ? suit.title : d && !d->title.empty() ? d->title : suit.label;
             }
-            const bool wrongClothes = worn != t.disguise;
-            t.status = !t.byOther && Satisfies(t.method, method) && !wrongClothes ? Status::Done : Status::Failed;
+            const bool wrongClothes = !t.anyDisguise && worn != t.disguise;
+            const bool rightWay = t.anyMethod || Satisfies(t.method, method);
+            t.status = !t.byOther && rightWay && !wrongClothes ? Status::Done : Status::Failed;
             g_api->Log("%s (%s) died: accident %d, by 47 %d, weapon type %d -> %s, wearing \"%s\": %s", t.name.c_str(),
                        t.path.c_str(), known ? death.accident : -1, known ? death.byHitman : -1,
                        known ? death.weaponType : -1, method >= 0 ? MethodName(Method(method)) : "unknown",
@@ -847,97 +1030,18 @@ namespace
 
     void OnMenu()
     {
-        static int missionIndex = -1; // -1: not chosen yet (the mission played, else at random); 0: at random
-        const std::vector<MissionInfo> missions = Missions();
-
-        g_api->MenuSection("New contract");
-        if (missions.empty())
-            g_api->MenuNote("No mission known yet: play one, and RouletteBM records its people and disguises.");
-        else
+        g_api->MenuSection("Roulette");
+        if (g_api->MenuButton("Open the roulette", 1))
+            g_window.Open(true);
+        g_api->MenuNote("Contracts are drawn, accepted or refused on the roulette's sheet, also opened by the "
+                        "\"Roulette\" button of the game's main menu. The sheet shows over the game only when it "
+                        "runs in a window.");
+        if (g_contract.valid)
         {
-            if (missionIndex < 0)
-            {
-                missionIndex = 0;
-                for (int i = 0; i < int(missions.size()); ++i)
-                    if (missions[i].id == g_mission)
-                        missionIndex = i + 1;
-            }
-            missionIndex = std::min(missionIndex, int(missions.size()));
-            std::vector<const char*> names{"Any mission, at random"};
-            for (const MissionInfo& m : missions)
-                names.push_back(m.title.c_str());
-            g_api->MenuCombo("Mission", &missionIndex, names.data(), int(names.size()));
-            static const char* const counts[] = {"1 to 3, at random", "1", "2", "3"};
-            if (g_api->MenuCombo("Targets", &g_settings.targets, counts, int(std::size(counts))))
-                SaveSettings();
-            if (g_api->MenuSlider("Complications", &g_settings.complications, 0, 3))
-                SaveSettings();
-            if (g_api->MenuCheckbox("Each target in a set disguise", &g_settings.disguises))
-                SaveSettings();
-            g_api->MenuSpace();
-            if (g_api->MenuButton(g_contract.valid ? "Draw again" : "Draw a contract", 1))
-                Draw(missionIndex > 0 ? missions[missionIndex - 1].id : std::string(), g_settings.complications,
-                     g_settings.disguises != 0, g_settings.targets);
-            if (g_contract.valid)
-            {
-                g_api->MenuSameLine();
-                if (g_api->MenuButton("Clear", 0))
-                    Clear();
-            }
+            g_api->MenuRow("Contract", (g_contract.title + (g_contract.accepted ? "" : " (proposed)")).c_str());
+            if (g_contract.active)
+                g_api->MenuPill(g_contract.complete ? "DONE" : "LIVE", g_contract.complete ? GOOD : WARNING);
         }
-        if (!g_contract.valid)
-        {
-            g_api->MenuNote("The targets are people of the mission drawn at random, its own targets among the "
-                            "others. Draw it before the briefing, so as to bring the weapons it asks for. It is "
-                            "followed live once its mission starts, and kept until it is cleared or drawn again.");
-            return;
-        }
-
-        const Contract& c = g_contract;
-        g_api->MenuSection(c.title.c_str());
-        g_api->MenuRow("Contract", c.active ? (c.complete ? "complete" : "being played") : "waiting for its mission");
-        if (c.active)
-            g_api->MenuPill(c.complete ? "DONE" : "LIVE", c.complete ? GOOD : WARNING);
-        for (const TargetRule& t : c.targets)
-        {
-            g_api->MenuSpace();
-            g_api->MenuText(t.name.c_str(), 0, 1);
-            if (t.status == Status::Done)
-                g_api->MenuPill("AS ASKED", GOOD);
-            else if (t.status == Status::Failed)
-                g_api->MenuPill("NOT AS ASKED", BAD);
-            g_api->MenuRow("Kill with", MethodName(t.method));
-            g_api->MenuRow("Wearing", t.disguise.empty() ? "47's own suit" : t.disguiseLabel.c_str());
-            if (t.status == Status::Failed)
-            {
-                char what[256];
-                sprintf_s(what, "Died by %s%s, 47 wearing %s.",
-                          t.usedMethod >= 0 ? MethodName(Method(t.usedMethod)) : "an unknown cause",
-                          t.byOther ? " (not by 47)" : "", t.usedDisguise.empty() ? "his own suit" : t.usedDisguise.c_str());
-                g_api->MenuNote(what);
-            }
-        }
-        if (!c.complications.empty())
-        {
-            g_api->MenuSection("Complications");
-            for (const ComplicationRule& x : c.complications)
-            {
-                g_api->MenuText(ComplicationName(x.what), 0, 0);
-                if (c.active)
-                    g_api->MenuPill(x.broken ? "BROKEN" : "HOLDS", x.broken ? BAD : GOOD);
-            }
-        }
-        std::string gear;
-        std::vector<const char*> seen;
-        for (const TargetRule& t : c.targets)
-            if (const char* g = Gear(t.method); g && std::find(seen.begin(), seen.end(), g) == seen.end())
-            {
-                seen.push_back(g);
-                gear += (gear.empty() ? "" : ", ") + std::string(g);
-            }
-        g_api->MenuSpace();
-        if (!gear.empty())
-            g_api->MenuNote(("At the briefing, bring " + gear + ".").c_str());
         if (g_api->MenuCheckbox("Show the contract on the screen", &g_settings.hud))
             SaveSettings();
         g_api->MenuNote("Top right while its mission is played: each target, how and in what he must die, ticked "
@@ -946,9 +1050,16 @@ namespace
 
     // ------------------------------------------------------------------ the HUD
 
+    // The settings' language, else the game's (read on the game's thread: g_gameLanguage).
+    std::string LanguageCode()
+    {
+        const std::string& l = g_settings.language != "game" ? g_settings.language : g_gameLanguage;
+        return l == "fr" || l == "es" || l == "it" || l == "ru" ? l : "en";
+    }
+
     int LanguageIndex()
     {
-        const std::string language = g_api->Language();
+        const std::string language = LanguageCode();
         return language == "fr" ? 1 : language == "es" ? 2 : language == "it" ? 3 : language == "ru" ? 4 : 0;
     }
 
@@ -981,16 +1092,17 @@ namespace
         return i >= 0 && i < 5 ? names[LanguageIndex()][i] : "?";
     }
 
-    // 0 the title, 1 47's own suit, 2 contract complete, 3 contract failed, 4 an unknown cause.
+    // 0 the title, 1 47's own suit, 2 contract complete, 3 contract failed, 4 an unknown cause,
+    // 5 left to the player's choice.
     const char* Word(int which)
     {
-        static const char* const names[5][5] = {
-            {"CONTRACT", "47'S SUIT", "CONTRACT COMPLETE", "CONTRACT FAILED", "UNKNOWN"},
-            {"CONTRAT", "COSTUME DE 47", "CONTRAT REMPLI", "CONTRAT ÉCHOUÉ", "INCONNU"},
-            {"CONTRATO", "TRAJE DE 47", "CONTRATO CUMPLIDO", "CONTRATO FALLIDO", "DESCONOCIDO"},
-            {"CONTRATTO", "ABITO DI 47", "CONTRATTO COMPLETATO", "CONTRATTO FALLITO", "IGNOTO"},
-            {"КОНТРАКТ", "КОСТЮМ 47", "КОНТРАКТ ВЫПОЛНЕН", "КОНТРАКТ ПРОВАЛЕН", "НЕИЗВЕСТНО"}};
-        return names[LanguageIndex()][std::clamp(which, 0, 4)];
+        static const char* const names[5][6] = {
+            {"CONTRACT", "47'S SUIT", "CONTRACT COMPLETE", "CONTRACT FAILED", "UNKNOWN", "YOUR CHOICE"},
+            {"CONTRAT", "COSTUME DE 47", "CONTRAT REMPLI", "CONTRAT ÉCHOUÉ", "INCONNU", "AU CHOIX"},
+            {"CONTRATO", "TRAJE DE 47", "CONTRATO CUMPLIDO", "CONTRATO FALLIDO", "DESCONOCIDO", "A ELEGIR"},
+            {"CONTRATTO", "ABITO DI 47", "CONTRATTO COMPLETATO", "CONTRATTO FALLITO", "IGNOTO", "A SCELTA"},
+            {"КОНТРАКТ", "КОСТЮМ 47", "КОНТРАКТ ВЫПОЛНЕН", "КОНТРАКТ ПРОВАЛЕН", "НЕИЗВЕСТНО", "НА ВЫБОР"}};
+        return names[LanguageIndex()][std::clamp(which, 0, 5)];
     }
 
     // Capitals in UTF-8, for the languages of the HUD and of the game's names: ASCII, the
@@ -1075,8 +1187,8 @@ namespace
         {
             const Icon icon = t.status == Status::Done ? DONE : t.status == Status::Failed ? FAILED : PENDING;
             lines.push_back({Upper(t.name), 17.f, white, icon, 7.f});
-            const std::string wear = SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel);
-            lines.push_back({std::string(MethodText(t.method)) + "  \xC2\xB7  " + wear, 14.f, muted, NONE, 1.f});
+            const std::string wear = t.anyDisguise ? Word(5) : SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel);
+            lines.push_back({std::string(t.anyMethod ? Word(5) : MethodText(t.method)) + "  \xC2\xB7  " + wear, 14.f, muted, NONE, 1.f});
             if (t.status == Status::Failed)
             {
                 const std::string how = t.usedMethod >= 0 ? MethodText(Method(t.usedMethod)) : Word(4);
@@ -1139,24 +1251,634 @@ namespace
             y += h * 1.15f;
         }
     }
+
+    // ------------------------------------------------------------------ the sheet
+    //
+    // The page (ui\roulette.js) receives the whole state as JSON (SheetState) and sends back its
+    // intents (SheetMessage): draw, accept, refuse, reroll, import, setting, close.
+
+    // What the mod writes on the sheet itself; the page has its own texts (ui\texts.js).
+    // 0 to 4 the families, 5 the briefing, 6 and 7 a refused code.
+    const char* SheetText(int which)
+    {
+        static const char* const texts[5][8] = {
+            {"Accidents", "Poisons", "Firearms", "Explosives", "Close combat", "At the briefing", "Invalid code.",
+             "This code names a mission or someone RouletteBM does not know."},
+            {"Accidents", "Poisons", "Armes à feu", "Explosifs", "Corps à corps", "Au briefing", "Code invalide.",
+             "Ce code nomme une mission ou une personne que RouletteBM ne connaît pas."},
+            {"Accidentes", "Venenos", "Armas de fuego", "Explosivos", "Cuerpo a cuerpo", "En el briefing",
+             "Código no válido.", "Este código nombra una misión o a alguien que RouletteBM no conoce."},
+            {"Incidenti", "Veleni", "Armi da fuoco", "Esplosivi", "Corpo a corpo", "Al briefing", "Codice non valido.",
+             "Questo codice indica una missione o qualcuno che RouletteBM non conosce."},
+            {"Несчастные случаи", "Яды", "Огнестрельное оружие", "Взрывчатка", "Ближний бой", "На брифинге",
+             "Неверный код.", "Этот код указывает на миссию или человека, которых RouletteBM не знает."}};
+        return texts[LanguageIndex()][std::clamp(which, 0, 7)];
+    }
+
+    const char* ComplicationDetail(Complication c)
+    {
+        static const char* const texts[5][5] = {
+            {"End the mission with the Silent Assassin rating.", "Kill no one but the targets.",
+             "No body may be found.", "Never be spotted.", "Leave no witness."},
+            {"Terminer la mission avec le classement Assassin silencieux.", "Ne tuer personne d'autre que les cibles.",
+             "Aucun corps ne doit être découvert.", "Ne jamais être repéré.", "Ne laisser aucun témoin."},
+            {"Terminar la misión con la clasificación Asesino silencioso.", "No matar a nadie más que a los objetivos.",
+             "No debe hallarse ningún cuerpo.", "No ser detectado nunca.", "No dejar testigos."},
+            {"Finire la missione con la valutazione Assassino silenzioso.", "Non uccidere nessuno oltre ai bersagli.",
+             "Nessun corpo deve essere scoperto.", "Non essere mai scoperto.", "Non lasciare testimoni."},
+            {"Завершить миссию с рейтингом «Тихий убийца».", "Не убивать никого, кроме целей.",
+             "Ни одно тело не должно быть найдено.", "Никогда не попадаться на глаза.", "Не оставлять свидетелей."}};
+        const int i = int(c);
+        return i >= 0 && i < 5 ? texts[LanguageIndex()][i] : "";
+    }
+
+    // "FUSIL D'ASSAUT" gives "Fusil d'assaut": the HUD's capitals, back to a sentence's case.
+    std::string Sentence(std::string s)
+    {
+        bool first = true;
+        for (size_t i = 0; i < s.size(); ++i)
+        {
+            unsigned char& a = reinterpret_cast<unsigned char&>(s[i]);
+            const bool keep = first;
+            first = false;
+            if (a >= 'A' && a <= 'Z')
+            {
+                if (!keep)
+                    a = static_cast<unsigned char>(a - 'A' + 'a');
+            }
+            else if (a >= 0xC0 && i + 1 < s.size())
+            {
+                unsigned char& b = reinterpret_cast<unsigned char&>(s[i + 1]);
+                if (!keep)
+                {
+                    if (a == 0xC3 && b >= 0x80 && b <= 0x9E && b != 0x97)
+                        b = static_cast<unsigned char>(b + 0x20); // À..Þ -> à..þ
+                    else if (a == 0xD0 && b >= 0x90 && b <= 0x9F)
+                        b = static_cast<unsigned char>(b + 0x20); // А..П -> а..п
+                    else if (a == 0xD0 && b >= 0xA0 && b <= 0xAF)
+                    {
+                        a = 0xD1;
+                        b = static_cast<unsigned char>(b - 0x20); // Р..Я -> р..я
+                    }
+                    else if (a == 0xD0 && b == 0x81)
+                    {
+                        a = 0xD1;
+                        b = 0x91; // Ё -> ё
+                    }
+                }
+                ++i;
+            }
+        }
+        return s;
+    }
+
+    std::string Json(const std::string& s)
+    {
+        std::string out = "\"";
+        for (const char ch : s)
+        {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (ch == '"' || ch == '\\')
+                out += '\\', out += ch;
+            else if (ch == '\n')
+                out += "\\n";
+            else if (u < 0x20)
+            {
+                char hex[8];
+                sprintf_s(hex, "\\u%04x", u);
+                out += hex;
+            }
+            else
+                out += ch;
+        }
+        return out + "\"";
+    }
+
+    const char* Bool(bool b) { return b ? "true" : "false"; }
+
+    int MissionNumber(const std::string& id)
+    {
+        return id.size() >= 2 ? std::atoi(id.c_str() + 1) : 0;
+    }
+
+    bool Failed(const Contract& c)
+    {
+        return std::any_of(c.targets.begin(), c.targets.end(), [](const TargetRule& t) { return t.status == Status::Failed; });
+    }
+
+    const char* SheetStatus()
+    {
+        const Contract& c = g_contract;
+        if (!c.valid)
+            return "none";
+        if (!c.accepted)
+            return "proposed";
+        if (!c.active)
+            return "accepted";
+        if (Failed(c))
+            return "failed";
+        return c.complete ? "done" : "live";
+    }
+
+    std::string MethodJson(Method m)
+    {
+        const int family = FamilyOf(m);
+        return "{\"key\":" + Json(MethodKey(m)) + ",\"label\":" + Json(Sentence(MethodText(m))) +
+               ",\"family\":" + Json(SheetText(family)) + ",\"familyKey\":" + Json(FAMILY_KEYS[family]) + "}";
+    }
+
+    std::string OwnSuitJson()
+    {
+        return "{\"name\":" + Json(Sentence(Word(1))) + ",\"suit\":true}";
+    }
+
+    std::string DisguiseName(const DisguiseData& d)
+    {
+        return !d.title.empty() ? d.title : !d.label.empty() ? d.label : d.key;
+    }
+
+    // ------------------------------------------------------------------ the contract code
+    //
+    // "RBM1-M01-a-03-<target>.<target>": the mission, the mode (a, p, f), the complications (x for
+    // none), then each target as a hash of the level's name of the person, its method (a to k,
+    // z any) and its clothes (0 47's suit, 9 any, else a hash of their key). Hashes, so that two
+    // PCs which recorded the mission in a different order still agree.
+
+    std::string Hash(const std::string& s)
+    {
+        uint32_t h = 2166136261u;
+        for (const char ch : s)
+            h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+        std::string out(7, '0');
+        for (int i = 6; i >= 0; --i, h /= 36)
+            out[i] = "0123456789abcdefghijklmnopqrstuvwxyz"[h % 36];
+        return out;
+    }
+
+    std::string EncodeCode(const Contract& c)
+    {
+        if (!c.valid)
+            return {};
+        std::string code = "RBM1-" + c.mission + "-" + (c.mode == "purist" ? "p" : c.mode == "freestyle" ? "f" : "a") + "-";
+        if (c.complications.empty())
+            code += "x";
+        for (const auto& x : c.complications)
+            code += char('0' + int(x.what));
+        code += "-";
+        for (size_t i = 0; i < c.targets.size(); ++i)
+        {
+            const TargetRule& t = c.targets[i];
+            code += (i ? "." : "") + Hash(t.path);
+            code += t.anyMethod ? 'z' : char('a' + int(t.method));
+            code += t.anyDisguise ? "9" : t.disguise.empty() ? "0" : Hash(t.disguise);
+        }
+        return code;
+    }
+
+    void Import(std::string code)
+    {
+        code.erase(std::remove_if(code.begin(), code.end(), [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; }),
+                   code.end());
+        std::transform(code.begin(), code.end(), code.begin(), [](char ch) { return char(std::tolower(static_cast<unsigned char>(ch))); });
+        const auto parts = Split(code, '-');
+        g_codeError = SheetText(6);
+        if (parts.size() != 5 || parts[0] != "rbm1" || parts[1].size() != 3 || parts[2].size() != 1)
+            return;
+        std::string mission = parts[1];
+        mission[0] = 'M';
+        MissionData m;
+        if (!Load(mission, m))
+        {
+            g_codeError = SheetText(7);
+            return;
+        }
+        Contract c;
+        c.valid = true;
+        c.mission = mission;
+        c.mode = parts[2] == "p" ? "purist" : parts[2] == "f" ? "freestyle" : "assassin";
+        if (parts[3] != "x")
+            for (const char ch : parts[3])
+            {
+                if (ch < '0' || ch >= char('0' + int(Complication::Count)))
+                    return;
+                c.complications.push_back({Complication(ch - '0')});
+            }
+        for (const std::string& t : Split(parts[4], '.'))
+        {
+            if (t.size() != 9 && t.size() != 15)
+                return;
+            TargetRule rule;
+            const auto person = std::find_if(m.people.begin(), m.people.end(), [&](const PersonData& p) { return Hash(p.path) == t.substr(0, 7); });
+            if (person == m.people.end())
+            {
+                g_codeError = SheetText(7);
+                return;
+            }
+            rule.path = person->path;
+            const char method = t[7];
+            rule.anyMethod = method == 'z';
+            if (!rule.anyMethod)
+            {
+                if (method < 'a' || method >= char('a' + int(Method::Count)))
+                    return;
+                rule.method = Method(method - 'a');
+            }
+            const std::string clothes = t.substr(8);
+            rule.anyDisguise = clothes == "9";
+            if (clothes.size() == 7)
+            {
+                const auto d = std::find_if(m.disguises.begin(), m.disguises.end(), [&](const DisguiseData& x) { return Hash(x.key) == clothes; });
+                if (d == m.disguises.end())
+                {
+                    g_codeError = SheetText(7);
+                    return;
+                }
+                rule.disguise = d->key;
+            }
+            else if (clothes != "0" && clothes != "9")
+                return;
+            c.targets.push_back(rule);
+        }
+        if (c.targets.empty())
+            return;
+        Label(c);
+        if (!g_mission.empty() && g_mission == mission)
+            Relabel(c, g_live);
+        g_contract = c;
+        ++g_draws;
+        g_codeError.clear();
+        SaveContract();
+        g_api->Log("contract loaded from a code for %s (%u targets)", mission.c_str(), unsigned(c.targets.size()));
+    }
+
+    // ------------------------------------------------------------------ difficulty
+
+    struct Weight
+    {
+        float value;
+        std::string text, target;
+    };
+
+    // An estimate: each target, its method and its clothes, then the complications.
+    std::string DifficultyJson(const Contract& c)
+    {
+        static const float methodWeights[] = {1.5f, 0.5f, 0.5f, 0.8f, 0.8f, 0.8f, 1.0f, 1.5f, 1.5f, 2.0f, 1.5f};
+        static const float complicationWeights[] = {3.f, 1.f, 1.f, 2.f, 1.5f};
+        float total = 0.f;
+        std::vector<Weight> weights;
+        for (const TargetRule& t : c.targets)
+        {
+            total += 1.f;
+            if (!t.anyMethod)
+                weights.push_back({methodWeights[int(t.method)], Sentence(MethodText(t.method)), t.name});
+            if (!t.anyDisguise)
+                weights.push_back({t.disguise.empty() ? 1.5f : 1.f,
+                                   t.disguise.empty() ? Sentence(Word(1)) : !t.disguiseTitle.empty() ? t.disguiseTitle : t.disguiseLabel,
+                                   t.name});
+        }
+        for (const auto& x : c.complications)
+            weights.push_back({complicationWeights[int(x.what)], Sentence(ComplicationText(x.what)), ""});
+        for (const Weight& w : weights)
+            total += w.value;
+        const int score = std::clamp(int(std::lround(total * 0.75f)), 1, 10);
+        std::stable_sort(weights.begin(), weights.end(), [](const Weight& a, const Weight& b) { return a.value > b.value; });
+        std::string factors;
+        for (size_t i = 0; i < weights.size() && i < 3; ++i)
+            factors += std::string(i ? "," : "") + "{\"text\":" + Json(weights[i].text) + ",\"target\":" + Json(weights[i].target) + "}";
+        return "{\"score\":" + std::to_string(score) + ",\"factors\":[" + factors + "]}";
+    }
+
+    // ------------------------------------------------------------------ the state
+
+    std::string SheetState(bool open)
+    {
+        const Contract& c = g_contract;
+        const Settings& s = g_settings;
+        const std::vector<MissionInfo> missions = Missions();
+        std::string j = "{\"open\":" + std::string(Bool(open));
+        j += ",\"language\":" + Json(LanguageCode());
+        j += ",\"status\":" + Json(SheetStatus());
+        j += ",\"inMission\":" + std::string(Bool(!g_mission.empty()));
+        j += ",\"drawable\":" + std::string(Bool(!DrawableMissions().empty()));
+
+        j += ",\"missions\":[";
+        for (size_t i = 0; i < missions.size(); ++i)
+            j += std::string(i ? "," : "") + "{\"id\":" + Json(missions[i].id) + ",\"title\":" + Json(missions[i].title) +
+                 ",\"number\":" + std::to_string(MissionNumber(missions[i].id)) +
+                 ",\"active\":" + Bool(!s.missionsOff.count(missions[i].id)) + "}";
+        j += "]";
+
+        std::string current;
+        for (const MissionInfo& m : missions)
+            if (m.id == g_mission)
+                current = m.title;
+        j += ",\"current\":" + (g_mission.empty() ? std::string("null") : "{\"title\":" + Json(current.empty() ? g_mission : current) + "}");
+
+        j += ",\"mission\":" + (c.valid ? "{\"id\":" + Json(c.mission) + ",\"title\":" + Json(c.title) + ",\"number\":" +
+                                              std::to_string(MissionNumber(c.mission)) + "}"
+                                        : std::string("null"));
+        j += ",\"contractMode\":" + (c.valid ? Json(c.mode) : std::string("null"));
+        j += ",\"draw\":" + std::to_string(g_draws);
+
+        // What the contract's mission holds: as seen now if it is being played.
+        MissionData known;
+        if (c.valid)
+            Load(c.mission, known);
+        if (c.valid && g_live.id == c.mission && !g_live.people.empty())
+            known.people = g_live.people;
+
+        // The targets, as asked and as they died.
+        j += ",\"targets\":[";
+        for (size_t i = 0; i < c.targets.size(); ++i)
+        {
+            const TargetRule& t = c.targets[i];
+            bool fromGame = false;
+            for (const PersonData& p : known.people)
+                if (p.path == t.path)
+                    fromGame = p.fromGame;
+            std::string detail;
+            if (t.status == Status::Failed)
+                detail = "\xE2\x86\x92 " + Sentence(t.usedMethod >= 0 ? MethodText(Method(t.usedMethod)) : Word(4)) +
+                         " \xC2\xB7 " + Sentence(SuitText(t.usedDisguiseKey, t.usedDisguise, ""));
+            const std::string status = t.status == Status::Done ? "done" : t.status == Status::Failed ? "failed" : "pending";
+            std::string disguise = "null";
+            if (!t.anyDisguise)
+                disguise = t.disguise.empty() ? OwnSuitJson()
+                                              : "{\"name\":" + Json(!t.disguiseTitle.empty() ? t.disguiseTitle : t.disguiseLabel) +
+                                                    ",\"suit\":false}";
+            j += std::string(i ? "," : "") + "{\"name\":" + Json(t.name) + ",\"fromGame\":" + Bool(fromGame) +
+                 ",\"status\":" + Json(status) + ",\"detail\":" + Json(detail) +
+                 ",\"method\":" + (t.anyMethod ? std::string("null") : MethodJson(t.method)) + ",\"disguise\":" + disguise + "}";
+        }
+        j += "]";
+
+        j += ",\"complications\":[";
+        for (size_t i = 0; i < c.complications.size(); ++i)
+        {
+            const ComplicationRule& x = c.complications[i];
+            const std::string status = !c.active ? "live" : x.broken ? "failed" : "done";
+            j += std::string(i ? "," : "") + "{\"key\":" + Json(ComplicationKey(x.what)) + ",\"title\":" +
+                 Json(Sentence(ComplicationText(x.what))) + ",\"detail\":" + Json(ComplicationDetail(x.what)) +
+                 ",\"status\":" + Json(status) + "}";
+        }
+        j += "]";
+
+        // What rolls on the sheet: the methods of the mode, the mission's clothes.
+        j += ",\"catalogue\":{\"methods\":[";
+        const std::vector<Method> methods = AllowedMethods(c.valid ? c.mode : s.mode);
+        for (size_t i = 0; i < methods.size(); ++i)
+            j += std::string(i ? "," : "") + MethodJson(methods[i]);
+        j += "],\"disguises\":[" + OwnSuitJson();
+        for (const DisguiseData& d : known.disguises)
+            j += ",{\"name\":" + Json(DisguiseName(d)) + ",\"suit\":false}";
+        j += "]}";
+
+        // What to bring at the briefing.
+        j += ",\"preparation\":[";
+        std::set<int> brought;
+        for (const TargetRule& t : c.targets)
+        {
+            if (t.anyMethod || !Gear(t.method) || !brought.insert(int(t.method)).second)
+                continue;
+            const char* icon = t.method == Method::Poison ? "poison" : t.method == Method::Explosive ? "explosive" : "weapon";
+            j += std::string(brought.size() > 1 ? "," : "") + "{\"title\":" + Json(SheetText(5)) + ",\"name\":" +
+                 Json(Sentence(MethodText(t.method))) + ",\"icon\":" + Json(icon) + "}";
+        }
+        j += "]";
+
+        j += ",\"difficulty\":" + (c.valid ? DifficultyJson(c) : std::string("null"));
+        j += ",\"rerollable\":" + std::string(Bool(c.valid && !c.active));
+        j += ",\"code\":" + Json(EncodeCode(c));
+        j += ",\"codeError\":" + Json(g_codeError);
+
+        // Broken: a target not killed as asked, or a complication not held.
+        std::string reason;
+        if (c.active)
+        {
+            for (const TargetRule& t : c.targets)
+                if (t.status == Status::Failed)
+                    reason += (reason.empty() ? "" : " \xC2\xB7 ") + t.name;
+            for (const auto& x : c.complications)
+                if (x.broken)
+                    reason += (reason.empty() ? "" : " \xC2\xB7 ") + Sentence(ComplicationText(x.what));
+        }
+        j += ",\"broken\":" + std::string(Bool(!reason.empty()));
+        j += ",\"reason\":" + Json(reason);
+
+        std::string families;
+        for (int i = 0; i < FAMILY_COUNT; ++i)
+            families += std::string(i ? "," : "") + Bool(s.families[i] != 0);
+        j += ",\"settings\":{\"mode\":" + Json(s.mode) + ",\"sounds\":" + Bool(s.sounds != 0) + ",\"language\":" +
+             Json(s.language) + ",\"targetsMin\":" + std::to_string(s.targetsMin) + ",\"targetsMax\":" +
+             std::to_string(s.targetsMax) + ",\"complications\":" + std::to_string(s.complications) +
+             ",\"families\":[" + families + "],\"setMethod\":" + Bool(s.setMethod != 0) + ",\"setDisguise\":" +
+             Bool(s.setDisguise != 0) + ",\"gameTargets\":" + Bool(s.gameTargets != 0) + ",\"hud\":" + Bool(s.hud != 0) + "}";
+        j += ",\"families\":[";
+        for (int i = 0; i < FAMILY_COUNT; ++i)
+            j += std::string(i ? "," : "") + Json(SheetText(i));
+        j += "],\"familyKeys\":[";
+        for (int i = 0; i < FAMILY_COUNT; ++i)
+            j += std::string(i ? "," : "") + Json(FAMILY_KEYS[i]);
+        j += "]}";
+        return j;
+    }
+
+    // ------------------------------------------------------------------ the page's intents
+
+    // A field of the page's flat JSON (JSON.stringify writes no spaces): a string unescaped, else
+    // the bare value ("3", "true").
+    std::string Field(const std::string& json, const char* name)
+    {
+        const std::string key = std::string("\"") + name + "\":";
+        size_t i = json.find(key);
+        if (i == std::string::npos)
+            return {};
+        i += key.size();
+        if (i < json.size() && json[i] == '"')
+        {
+            std::string out;
+            for (++i; i < json.size() && json[i] != '"'; ++i)
+            {
+                if (json[i] == '\\' && i + 1 < json.size())
+                {
+                    ++i;
+                    if (json[i] == 'u' && i + 4 < json.size())
+                    {
+                        const unsigned cp = unsigned(std::strtoul(json.substr(i + 1, 4).c_str(), nullptr, 16));
+                        i += 4;
+                        if (cp < 0x80)
+                            out += char(cp);
+                        else if (cp < 0x800)
+                            out += char(0xC0 | (cp >> 6)), out += char(0x80 | (cp & 0x3F));
+                        else
+                            out += char(0xE0 | (cp >> 12)), out += char(0x80 | ((cp >> 6) & 0x3F)), out += char(0x80 | (cp & 0x3F));
+                        continue;
+                    }
+                    out += json[i] == 'n' ? '\n' : json[i];
+                }
+                else
+                    out += json[i];
+            }
+            return out;
+        }
+        const size_t end = json.find_first_of(",}", i);
+        return json.substr(i, end == std::string::npos ? std::string::npos : end - i);
+    }
+
+    void ApplySetting(const std::string& json)
+    {
+        Settings& s = g_settings;
+        const std::string key = Field(json, "key"), value = Field(json, "value");
+        const bool on = value == "true";
+        const int number = std::atoi(value.c_str());
+        if (key == "mode" && (value == "assassin" || value == "purist" || value == "freestyle"))
+            s.mode = value;
+        else if (key == "language" &&
+                 (value == "game" || value == "en" || value == "fr" || value == "es" || value == "it" || value == "ru"))
+            s.language = value;
+        else if (key == "targetsMin")
+            s.targetsMax = std::max(s.targetsMax, s.targetsMin = std::clamp(number, 1, 3));
+        else if (key == "targetsMax")
+            s.targetsMin = std::min(s.targetsMin, s.targetsMax = std::clamp(number, 1, 3));
+        else if (key == "complications")
+            s.complications = std::clamp(number, 0, 3);
+        else if (key == "family")
+        {
+            const int i = std::atoi(Field(json, "index").c_str());
+            if (i >= 0 && i < FAMILY_COUNT)
+                s.families[i] = on;
+        }
+        else if (key == "mission")
+        {
+            const std::string id = Field(json, "id");
+            if (on)
+                s.missionsOff.erase(id);
+            else if (!id.empty())
+                s.missionsOff.insert(id);
+        }
+        else if (key == "setMethod")
+            s.setMethod = on;
+        else if (key == "setDisguise")
+            s.setDisguise = on;
+        else if (key == "gameTargets")
+            s.gameTargets = on;
+        else if (key == "hud")
+            s.hud = on;
+        else if (key == "sounds")
+            s.sounds = on;
+        else
+            return;
+        SaveSettings();
+    }
+
+    // The sheet's thread.
+    void SheetMessage(const std::string& json)
+    {
+        std::lock_guard lock(g_lock);
+        const std::string action = Field(json, "action");
+        if (action == "draw" || action == "reroll")
+        {
+            if (!g_contract.active)
+                Draw();
+        }
+        else if (action == "accept")
+            Accept();
+        else if (action == "refuse")
+        {
+            if (!g_contract.active)
+                Clear();
+            g_codeError.clear();
+        }
+        else if (action == "import")
+        {
+            if (!g_contract.active)
+                Import(Field(json, "code"));
+        }
+        else if (action == "setting")
+            ApplySetting(json);
+        else
+            return;
+        g_window.Push();
+    }
+
+    // The game's thread: tells the sheet when the contract moved (a death, a complication, a
+    // mission started or ended).
+    void PushIfChanged()
+    {
+        static std::string last;
+        std::string now = std::string(SheetStatus()) + g_mission;
+        for (const TargetRule& t : g_contract.targets)
+            now += char('0' + int(t.status));
+        for (const auto& x : g_contract.complications)
+            now += x.broken ? 'b' : 'h';
+        if (now != last)
+        {
+            last = now;
+            g_window.Push();
+        }
+    }
+
+    int g_button = -1; // the main menu's button
+
+    void OnMainMenuButton(int button)
+    {
+        std::lock_guard lock(g_lock);
+        if (button != g_button)
+            return;
+        g_gameLanguage = g_api->Language();
+        g_window.Open(true);
+    }
+}
+
+// Window.cpp writes into Requiem's log through this.
+void RouletteLog(const char* format, ...)
+{
+    if (!g_api)
+        return;
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    g_api->Log("%s", text);
 }
 
 REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, RequiemEvents* events)
 {
-    if (api->version < 3) // the drawing, the menu tab, clothes, deaths and identities came with version 3
+    // Version 3 brought the drawing, the menu tab, clothes, deaths, identities, the main menu's
+    // buttons and the game's window.
+    if (api->version < 3 || !api->MainMenuButton || !api->GameWindow)
         return 0;
     g_api = api;
     strcpy_s(info->name, sizeof(info->name), "Roulette");
     strcpy_s(info->author, sizeof(info->author), "Stenda Group");
     strcpy_s(info->version, sizeof(info->version), ROULETTE_VERSION);
     g_folder = Widen(api->ModFolder());
+    g_gameLanguage = api->Language();
     LoadSettings();
     LoadContract();
-    events->OnMissionStart = OnMissionStart;
-    events->OnMissionEnd = OnMissionEnd;
-    events->OnFrame = OnFrame;
-    events->OnActorDied = OnActorDied;
-    events->OnHud = OnHud;
-    events->OnMenu = OnMenu;
+
+    // Every event under the lock the sheet's thread shares, and the sheet told when the contract moved.
+    events->OnMissionStart = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); OnMissionStart(); PushIfChanged(); };
+    events->OnMissionEnd = [] { std::lock_guard lock(g_lock); OnMissionEnd(); PushIfChanged(); };
+    events->OnFrame = [](float seconds) { std::lock_guard lock(g_lock); OnFrame(seconds); PushIfChanged(); };
+    events->OnActorDied = [](const RequiemActor* actor) { std::lock_guard lock(g_lock); OnActorDied(actor); PushIfChanged(); };
+    events->OnHud = [](float seconds) { std::lock_guard lock(g_lock); OnHud(seconds); };
+    events->OnMenu = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); OnMenu(); };
+    events->OnMainMenuButton = OnMainMenuButton;
+
+    g_button = api->MainMenuButton("Roulette");
+    if (g_button < 0)
+        api->Log("no button in the main menu: the roulette opens from the F9 menu");
+
+    Window::Params params;
+    params.gameWindow = [] { return static_cast<HWND>(g_api->GameWindow()); };
+    params.state = [](bool open) { std::lock_guard lock(g_lock); return SheetState(open); };
+    params.message = SheetMessage;
+    params.uiFolder = g_folder + L"\\ui";
+    params.dataFolder = g_folder + L"\\webview";
+    params.installQuestion = L"RouletteBM's sheet needs the Microsoft Edge WebView2 Runtime, which is missing.\n\nInstall it now?";
+    params.installFailed = L"The WebView2 Runtime could not be installed: the roulette's sheet will not show.";
+    g_window.Start(std::move(params));
     return 1;
 }

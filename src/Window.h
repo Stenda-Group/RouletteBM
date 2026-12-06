@@ -1,0 +1,44 @@
+// The roulette's window: a WebView2 view laid over the game's window, which shows ui\index.html
+// (the contract sheet). It runs on a thread of its own. The mod hands it the state as JSON when
+// asked (Params::state) and receives the page's intents (Params::message); the page never draws
+// anything by itself.
+//
+// While the sheet is open the window covers the game's client area and takes the mouse and the
+// keyboard; closed, it is hidden. It hides too while another program is in front, and closes if
+// the player switches away (Alt+Tab).
+#pragma once
+
+#include <windows.h>
+#include <atomic>
+#include <functional>
+#include <string>
+#include <thread>
+
+class Window
+{
+public:
+    struct Params
+    {
+        std::function<HWND()> gameWindow;              // the game's window, nullptr outside the game
+        std::function<std::string(bool open)> state;   // the page's state, JSON
+        std::function<void(const std::string& json)> message; // an intent of the page, JSON
+        std::wstring uiFolder;    // served as https://roulette.mod/
+        std::wstring dataFolder;  // WebView2's own files
+        std::wstring installQuestion, installFailed; // asked when the WebView2 runtime is missing
+        bool devTools = false;
+    };
+
+    ~Window();
+    void Start(Params params);
+    void Open(bool open);   // from any thread
+    void Push();            // the state changed: sent to the page again (any thread)
+    bool IsOpen() const { return m_open; }
+
+private:
+    void Loop();
+
+    Params m_params;
+    std::thread m_thread;
+    std::atomic<HWND> m_hwnd = nullptr;
+    std::atomic<bool> m_open = false;
+};
