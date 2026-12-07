@@ -722,6 +722,12 @@ namespace
         }
         if (c.mission.empty() || c.targets.empty())
             return;
+        // Kept before the tutorial and the ending left the roulette: not a contract any more.
+        if (NotAMission(c.mission))
+        {
+            g_api->Log("contract for %s left aside: no longer a mission of the roulette", c.mission.c_str());
+            return;
+        }
         if (c.mode.empty()) // a contract of the first versions, drawn from the F9 menu
         {
             c.mode = "assassin";
