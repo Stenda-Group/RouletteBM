@@ -4,7 +4,7 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/version-0.1.0-d7141e?style=for-the-badge&labelColor=111113)
+![Version](https://img.shields.io/badge/version-0.1.1-d7141e?style=for-the-badge&labelColor=111113)
 ![Game](https://img.shields.io/badge/Hitman-Blood%20Money-d7141e?style=for-the-badge&labelColor=111113)
 ![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%205-f2f2f2?style=for-the-badge&labelColor=111113)
 
@@ -72,7 +72,7 @@ The sheet's **Settings** choose the number of targets, the most complications, t
 
 ## Install
 
-1. Install [Requiem](https://github.com/Stenda-Group/Requiem), the version after 0.1.5 (SDK 5).
+1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B).
 2. Download the [latest release](../../releases/latest) of RouletteBM and unzip it into the game's `Requiem\mods` folder: `RouletteBM.dll` there, the `ui` folder in `Requiem\mods\RouletteBM`.
 3. Start the game: **Roulette** is in the main menu.
 
