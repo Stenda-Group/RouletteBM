@@ -33,6 +33,9 @@ public:
     void Open(bool open);   // from any thread
     void Push();            // the state changed: sent to the page again (any thread)
     bool IsOpen() const { return m_open; }
+    // A key that also closes the sheet (the one that opened it), 0 none: read from the keyboard
+    // itself, since neither the game (no longer in front) nor the page is sure to get it.
+    void SetCloseKey(int vk) { m_closeKey = vk; }
 
 private:
     void Loop();
@@ -41,4 +44,5 @@ private:
     std::thread m_thread;
     std::atomic<HWND> m_hwnd = nullptr;
     std::atomic<bool> m_open = false;
+    std::atomic<int> m_closeKey = 0;
 };

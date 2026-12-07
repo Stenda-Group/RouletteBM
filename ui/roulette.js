@@ -26,6 +26,7 @@ const roulette = (() => {
 
   const COMPLICATION_ICONS = {
     silent_assassin: 'i-sa', only_targets: 'i-victime', no_bodies: 'i-corps', never_spotted: 'i-oeil', no_witnesses: 'i-temoin',
+    no_pacifications: 'i-ko', no_disguise_change: 'i-costume', kill_order: 'i-ordre',
   };
 
   // ---------------------------------------------------------------- Language
@@ -194,6 +195,9 @@ const roulette = (() => {
       const head = el('div', 'mode__head');
       head.append(el('span', 'mode__name', t('mode_' + m.key)));
       if (m.byDefault) head.append(el('span', 'mode__default', t('by_default')));
+      const history = state.history;
+      if (m.key === 'purist' && history && (history.streak || history.best))
+        head.append(el('span', 'mode__streak', t('streak') + history.streak));
       const lines = el('ul', 'mode__lines');
       m.lines.forEach(([iconId, n]) => {
         const li = el('li', 'mode__line');
@@ -210,6 +214,44 @@ const roulette = (() => {
     });
   }
 
+  // The last contracts played, the latest first: mission, mode, how it ended, why.
+  function renderHistory() {
+    const h = state.history || { entries: [] };
+    $('history').hidden = !h.entries.length;
+    const list = $('history-list');
+    list.replaceChildren();
+    h.entries.forEach((e) => {
+      const li = el('li', 'history__entry history__entry--' + e.result);
+      const when = new Date(e.date.replace(' ', 'T'));
+      const date = isNaN(when) ? e.date : when.toLocaleDateString(language, { day: '2-digit', month: '2-digit', year: 'numeric' });
+      li.append(el('span', 'history__number', String(e.number).padStart(2, '0')),
+        el('span', 'history__mission', e.mission),
+        el('span', 'history__mode', modeName(e.mode)),
+        el('span', 'history__result', t('result_' + e.result)),
+        el('span', 'history__date', date));
+      if (e.reason) li.title = e.reason;
+      list.append(li);
+    });
+    $('history-best').textContent = h.best ? t('best_streak').replace('%s', h.best) : '';
+  }
+
+  // A new version published on GitHub (src/Update.cpp): announced, then installed in one click;
+  // it serves the next time the game starts.
+  function renderUpdate() {
+    const u = state.update || {};
+    const zone = $('update');
+    zone.hidden = !['available', 'downloading', 'installed', 'error'].includes(u.state);
+    if (zone.hidden) return;
+    zone.className = 'update update--' + u.state;
+    const v = u.version || '';
+    $('update-text').textContent = u.state === 'available' ? t('update_available').replace('%s', v)
+      : u.state === 'downloading' ? t('update_downloading').replace('%s', v)
+      : u.state === 'installed' ? t('update_installed').replace('%s', v)
+      : t('update_failed').replace('%s', t('update_error_' + (u.error || 'network')));
+    $('btn-update').hidden = !(u.state === 'available' || u.state === 'error');
+    $('btn-update-page').hidden = u.state === 'downloading';
+  }
+
   function renderHome() {
     const text = $('home-text');
     const b = $('btn-draw');
@@ -220,9 +262,11 @@ const roulette = (() => {
     text.textContent = !state.drawable ? t('home_nothing')
       : state.inMission ? t('home_in_mission').replace('%s', (state.current && state.current.title) || '')
       : t('home_drawable');
+    renderHistory();
+    renderUpdate();
 
-    // The missions, once: their numbers and titles (Blood Money's images are not shown).
-    const key = (state.missions || []).map((m) => m.id + m.title).join('|');
+    // The missions, once: a view of each, taken in the game, with its number and title.
+    const key = (state.missions || []).map((m) => m.id + m.title + (m.image || '')).join('|');
     if (key === mosaicShown) return;
     mosaicShown = key;
     const zone = $('mosaic');
@@ -230,7 +274,8 @@ const roulette = (() => {
     const missions = state.missions || [];
     for (let i = 0; i < 36 && missions.length; i++) {
       const m = missions[(i * 5) % missions.length];
-      const c = el('div', 'text');
+      const c = el('div', m.image ? 'text text--image' : 'text');
+      if (m.image) c.style.backgroundImage = `linear-gradient(180deg, rgba(9,9,11,0) 40%, rgba(9,9,11,.85) 100%), url("${m.image}")`;
       c.append(el('b', '', String(m.number).padStart(2, '0')), el('span', '', m.title));
       zone.append(c);
     }
@@ -298,6 +343,26 @@ const roulette = (() => {
     $('banner-kicker').textContent = t('mission');
     $('banner-mission').textContent = m ? `${m.number} / ${missionCount()}` : '';
     $('banner-number').textContent = m ? String(m.number).padStart(2, '0') : '';
+    showBackdrop(m && m.image);
+  }
+
+  // The drawn mission's view behind the banner, faded in once loaded.
+  let backdropShown = '';
+  function showBackdrop(url) {
+    const b = $('banner-backdrop');
+    $('banner').classList.toggle('banner--image', !!url);
+    if ((url || '') === backdropShown) return;
+    backdropShown = url || '';
+    b.classList.remove('loaded');
+    b.style.backgroundImage = '';
+    if (!url) return;
+    const img = new Image();
+    img.onload = () => {
+      if (backdropShown !== url) return;
+      b.style.backgroundImage = `url("${url}")`;
+      b.classList.add('loaded');
+    };
+    img.src = url;
   }
 
   function renderBanner(animate) {
@@ -315,6 +380,7 @@ const roulette = (() => {
       $('banner-place').textContent = x.title;
       $('banner-mission').textContent = '';
       $('banner-number').textContent = String(x.number).padStart(2, '0');
+      showBackdrop(x.image);
       sound.tick();
     }, 90);
     timers.push(turn);
@@ -507,7 +573,7 @@ const roulette = (() => {
       s === 'accepted' ? (state.inMission ? t('help_other_mission') : t('help_accepted')).replace('%s', m ? m.title : '')
       : s === 'live' ? t('help_live')
       : s === 'done' ? t('help_done')
-      : s === 'proposed' && !state.inMission ? t('help_proposed')
+      : s === 'proposed' && !state.inMission ? t(state.campaign && state.settings.startMission ? 'help_proposed_start' : 'help_proposed')
       : '';
 
     $('breach').hidden = !state.broken;
@@ -521,6 +587,8 @@ const roulette = (() => {
     // Methods, disguises and families are set in Freestyle only: the other modes fix them.
     const free = r.mode === 'freestyle';
     document.querySelectorAll('[data-freestyle]').forEach((n) => { n.hidden = !free; });
+    // What binds the game needs Requiem's version 5.
+    document.querySelectorAll('[data-campaign]').forEach((n) => { n.hidden = !state.campaign; });
     const note = $('note-freestyle');
     note.hidden = free;
     note.textContent = t('note_freestyle');
@@ -642,6 +710,8 @@ const roulette = (() => {
   $('btn-close').onclick = () => send({ action: 'close' });
   $('btn-settings').onclick = () => { $('settings').hidden = false; };
   $('btn-back').onclick = () => { $('settings').hidden = true; };
+  $('btn-update').onclick = () => { sound.click(); send({ action: 'update_install' }); };
+  $('btn-update-page').onclick = () => send({ action: 'update_page' });
 
   document.querySelectorAll('[data-setting]').forEach((c) => {
     c.onchange = () => send({ action: 'setting', key: c.dataset.setting, value: c.checked });

@@ -1,6 +1,7 @@
 // RouletteBM: a contract drawn at random for a mission of Hitman: Blood Money (who must die, how,
 // in which disguise, with which complications), followed live while the mission is played. A
-// Requiem mod: it talks to the game only through sdk/RequiemMod.h (version 3).
+// Requiem mod: it talks to the game only through sdk/RequiemMod.h (version 3, and 5 when
+// Requiem offers it).
 //
 // The targets are one to three people of the mission drawn at random: anyone, the mission's own
 // targets among the others, with no preference for them. Each one has a name (Requiem's
@@ -28,8 +29,16 @@
 //  - the clothes 47 wears at that moment (RequiemApi::HitmanSuit: every variant of a uniform
 //    counts);
 //  - the complications: the mission's counts (RequiemApi::Rating), and for "only the targets"
-//    whom 47 killed (the contract's targets and the mission's own are allowed).
+//    whom 47 killed (the contract's targets and the mission's own are allowed); whom he knocked
+//    out, what he wears, in which order the targets die.
+//
+// With Requiem's version 5 an accepted contract also binds the game: accepting starts its mission
+// (Purist on Professional), the briefing puts its weapons and only them in 47's suitcase, Purist
+// allows no save, the briefing's and the map's objectives are its own, and a rule broken for good
+// fails the mission on the game's screen. How each one ended is kept (history.txt), with the
+// Purist streak.
 #include "RequiemMod.h"
+#include "Update.h"
 #include "Window.h"
 
 #include <windows.h>
@@ -54,6 +63,9 @@
 namespace
 {
     const RequiemApi* g_api = nullptr;
+
+    // Requiem's version 5: the campaign (StartMission, SetLoadout, SetObjective, FailMission...).
+    bool V5() { return g_api && g_api->version >= 5; }
 
     // ------------------------------------------------------------------ the contract
 
@@ -80,6 +92,9 @@ namespace
         NoBodiesFound,
         NeverSpotted,
         NoWitnesses,
+        NoPacifications,   // no one knocked out but the targets
+        NoDisguiseChange,  // 47 ends as he began
+        KillOrder,         // the targets die in the contract's order
         Count
     };
 
@@ -120,6 +135,15 @@ namespace
         bool active = false;         // its mission is being played
         bool complete = false;       // every target dead as asked
         int strayKills = 0;          // people 47 killed who were neither its targets nor the mission's
+        int knockouts = 0;           // people knocked out who were not its targets
+        bool orderBroken = false;    // a target died while one listed above him lived
+        std::string startSuit;       // what 47 wore when the mission began ("" his own suit)
+        bool suitSeen = false;       // startSuit read
+        DWORD suitOff = 0;           // since when he wears something else (0: he does not)
+        bool suitChanged = false;
+        DWORD brokenAt = 0;          // when a rule broke for good (the mission fails a moment later)
+        bool failSent = false;       // the mission was failed for it
+        bool remembered = false;     // its end was written into the history
     };
 
     const char* MethodName(Method method)
@@ -133,7 +157,8 @@ namespace
     const char* ComplicationName(Complication complication)
     {
         static const char* const names[] = {"Silent Assassin", "Kill only the targets", "No bodies found",
-                                            "Never spotted", "No witnesses"};
+                                            "Never spotted", "No witnesses", "No pacifications",
+                                            "No disguise change", "Kill order enforced"};
         return int(complication) >= 0 && int(complication) < int(std::size(names)) ? names[int(complication)] : "?";
     }
 
@@ -216,7 +241,8 @@ namespace
 
     const char* ComplicationKey(Complication c)
     {
-        static const char* const keys[] = {"silent_assassin", "only_targets", "no_bodies", "never_spotted", "no_witnesses"};
+        static const char* const keys[] = {"silent_assassin", "only_targets", "no_bodies", "never_spotted", "no_witnesses",
+                                           "no_pacifications", "no_disguise_change", "kill_order"};
         return int(c) >= 0 && int(c) < int(std::size(keys)) ? keys[int(c)] : "";
     }
 
@@ -290,8 +316,13 @@ namespace
         int setMethod = 1, setDisguise = 1;           // Freestyle
         int allowSuit = 1;              // Freestyle: 47's own suit may come out of the draw
         int gameTargets = 0;            // only the mission's own targets
+        int startMission = 1;           // accepting a contract starts its mission (version 5)
+        int imposeLoadout = 1;          // the contract's weapons, and only them, in 47's suitcase
+        int failOnBreak = 1;            // a rule broken for good fails the mission at once
+        int checkUpdates = 1;           // the latest release read on GitHub when the mod loads
         std::set<std::string> missionsOff; // missions the draw leaves out
-        std::string test;       // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in
+        std::string test;       // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in;
+                                // "15 start M01": a contract for M01 drawn and accepted 15 s after loading
     };
     Settings g_settings;
 
@@ -345,6 +376,14 @@ namespace
                 s.allowSuit = number != 0;
             else if (key == "game_targets")
                 s.gameTargets = number != 0;
+            else if (key == "start_mission")
+                s.startMission = number != 0;
+            else if (key == "impose_loadout")
+                s.imposeLoadout = number != 0;
+            else if (key == "fail_on_break")
+                s.failOnBreak = number != 0;
+            else if (key == "check_updates")
+                s.checkUpdates = number != 0;
             else if (key == "missions_off")
             {
                 for (const std::string& id : Split(value, ','))
@@ -377,6 +416,10 @@ namespace
         text += "set_disguise=" + std::to_string(s.setDisguise) + "\n";
         text += "allow_suit=" + std::to_string(s.allowSuit) + "\n";
         text += "game_targets=" + std::to_string(s.gameTargets) + "\n";
+        text += "start_mission=" + std::to_string(s.startMission) + "\n";
+        text += "impose_loadout=" + std::to_string(s.imposeLoadout) + "\n";
+        text += "fail_on_break=" + std::to_string(s.failOnBreak) + "\n";
+        text += "check_updates=" + std::to_string(s.checkUpdates) + "\n";
         text += "missions_off=" + off + "\n";
         if (!g_settings.test.empty())
             text += "test=" + g_settings.test + "\n";
@@ -510,6 +553,12 @@ namespace
     std::vector<RequiemActor> g_actors(512); // this frame's
 
     bool g_instinctChosen = false;          // Instinct shows the contract's targets
+
+    // The rules an accepted contract imposes on the game (version 5), further down.
+    void Impose();
+    void FollowRules();
+    void TakeBriefingKey();
+    void Remember(const char* result, const std::string& reason);
 
     // The tutorial (M00, Death of a Showman) and the campaign's ending (M13, Requiem) are no
     // contracts: the roulette ignores them altogether (no draw, no record, no photo, no HUD).
@@ -683,6 +732,7 @@ namespace
         g_contract = c;
         g_api->Log("contract for %s kept from last time (%u targets, %u complications)", c.mission.c_str(),
                    unsigned(c.targets.size()), unsigned(c.complications.size()));
+        Impose();
     }
 
     void Restart(Contract& c)
@@ -699,6 +749,15 @@ namespace
             x.broken = false;
         c.complete = false;
         c.strayKills = 0;
+        c.knockouts = 0;
+        c.orderBroken = false;
+        c.startSuit.clear();
+        c.suitSeen = false;
+        c.suitOff = 0;
+        c.suitChanged = false;
+        c.brokenAt = 0;
+        c.failSent = false;
+        c.remembered = false;
     }
 
     // Missions the draw may pick: known (recorded or written in the code), not left out.
@@ -801,29 +860,45 @@ namespace
         if (c.targets.empty())
             return false;
 
-        // Complications: Silent Assassin covers all the others, so it comes alone. Purist: it,
-        // always (the rule of the mode, not a draw). Assassin: a hitman's own, never the rating;
-        // between one and the setting (0: none), as in Roulette 47.
+        // Complications. Purist: Silent Assassin, always (the rule of the mode, not a draw).
+        // Assassin: a hitman's own, never the rating; between one and the setting (0: none), as in
+        // Roulette 47. Silent Assassin covers the rating's own counts (a kill, a body, being
+        // spotted, a witness): never drawn with them. "No disguise change" only when no target
+        // asks for clothes, a kill order only with two targets or more.
         if (purist)
             c.complications.push_back({Complication::SilentAssassin});
         else
         {
+            const auto rating = [](int i) {
+                return i == int(Complication::OnlyTargets) || i == int(Complication::NoBodiesFound) ||
+                       i == int(Complication::NeverSpotted) || i == int(Complication::NoWitnesses);
+            };
+            const bool clothesAsked = std::any_of(c.targets.begin(), c.targets.end(),
+                                                  [](const TargetRule& t) { return !t.anyDisguise && !t.disguise.empty(); });
             std::vector<int> pool;
             for (int i = 0; i < int(Complication::Count); ++i)
-                if (!(s.mode == "assassin" && i == int(Complication::SilentAssassin)))
-                    pool.push_back(i);
+            {
+                if (s.mode == "assassin" && i == int(Complication::SilentAssassin))
+                    continue;
+                if ((i == int(Complication::NoDisguiseChange) && clothesAsked) ||
+                    (i == int(Complication::KillOrder) && c.targets.size() < 2))
+                    continue;
+                pool.push_back(i);
+            }
             std::shuffle(pool.begin(), pool.end(), g_random);
             const int most = std::clamp(s.complications, 0, 3);
             const int wanted = most == 0 ? 0 : std::uniform_int_distribution<int>(1, most)(g_random);
+            bool silent = false, counts = false;
             for (int i : pool)
             {
                 if (int(c.complications.size()) >= wanted)
                     break;
-                if (i == int(Complication::SilentAssassin) && !c.complications.empty())
+                const bool sa = i == int(Complication::SilentAssassin);
+                if ((sa && counts) || (rating(i) && silent))
                     continue;
+                silent = silent || sa;
+                counts = counts || rating(i);
                 c.complications.push_back({Complication(i)});
-                if (i == int(Complication::SilentAssassin))
-                    break;
             }
             std::sort(c.complications.begin(), c.complications.end(),
                       [](const ComplicationRule& a, const ComplicationRule& b) { return a.what < b.what; });
@@ -835,6 +910,7 @@ namespace
         ++g_draws;
         g_codeError.clear();
         SaveContract();
+        Impose();
         std::string summary;
         for (const auto& t : c.targets)
             summary += " [" + t.name + " (" + t.path + "): " + (t.anyMethod ? "any method" : MethodName(t.method)) +
@@ -857,13 +933,27 @@ namespace
             g_contract.active = true;
         }
         SaveContract();
+        Impose();
         g_api->Log("contract accepted");
+        // Its mission at once, from the game's menus (version 5): the Purist on Professional.
+        if (V5() && g_settings.startMission && g_mission.empty() && !g_contract.active)
+        {
+            const int difficulty = g_contract.mode == "purist" ? 3 : -1;
+            if (g_api->StartMission(g_contract.mission.c_str(), difficulty, 0))
+            {
+                g_api->Log("starting %s%s", g_contract.mission.c_str(), difficulty == 3 ? " on Professional" : "");
+                g_window.Open(false);
+            }
+            else
+                g_api->Log("%s could not be started from here", g_contract.mission.c_str());
+        }
     }
 
     void Clear()
     {
         g_contract = Contract{};
         SaveContract();
+        Impose();
         g_api->Log("contract cleared");
     }
 
@@ -1031,6 +1121,12 @@ namespace
         return g_api->version >= 4 && g_api->ActorPhoto && g_api->PhotoState && g_api->WeaponPhoto;
     }
 
+    // A view of the mission, taken in the game (TakeScenes) and chosen by eye: ui/photos/<mission>/scene.webp.
+    std::string SceneUrl(const std::string& mission)
+    {
+        return mission.empty() ? std::string() : PhotoUrl(mission + "/scene.jpg");
+    }
+
     std::string PhotoPath(const std::string& photo)
     {
         std::string file = std::string(g_api->ModFolder()) + "\\ui\\photos\\" + photo;
@@ -1137,6 +1233,81 @@ namespace
         g_api->Log("photos of %s: %d asked for", g_mission.c_str(), g_shotsAsked);
     }
 
+    // Views of the mission for the sheet (test=N scenes): up to a dozen points of view over the
+    // places where people gather, written to ui/photos/_scenes/<mission>/NN.jpg. One is chosen
+    // by eye and published as ui/photos/<mission>/scene.webp.
+    void TakeScenes()
+    {
+        if (g_api->version < 5 || !g_api->ScenePhoto || g_mission.empty() || !g_shots.empty())
+            return;
+        g_shotsAsked = g_shotsTaken = g_shotsFailed = 0;
+        struct Point
+        {
+            float x, y, z;
+        };
+        std::vector<Point> people;
+        const int count = ActorCount();
+        for (int i = 0; i < count; ++i)
+        {
+            const RequiemActor& a = g_actors[i];
+            if (a.kind != REQUIEM_ANIMAL && a.state == REQUIEM_AWAKE)
+                people.push_back({a.pos[0], a.pos[1], a.pos[2]});
+        }
+        // From behind someone, over his head, towards the people 3 to 18 m in front of him.
+        struct View
+        {
+            float eye[3], at[3];
+            int crowd;
+        };
+        std::vector<View> views;
+        for (const Point& a : people)
+        {
+            float sx = 0.f, sy = 0.f, sz = 0.f;
+            int n = 0;
+            for (const Point& b : people)
+            {
+                const float d = std::hypot(b.x - a.x, b.z - a.z);
+                if (d < 300.f || d > 1800.f || std::fabs(b.y - a.y) > 300.f)
+                    continue;
+                sx += b.x, sy += b.y, sz += b.z, ++n;
+            }
+            if (n < 2)
+                continue;
+            View v{};
+            v.at[0] = sx / n, v.at[1] = sy / n + 120.f, v.at[2] = sz / n;
+            float dx = a.x - v.at[0], dz = a.z - v.at[2];
+            const float flat = std::max(1.f, std::hypot(dx, dz));
+            dx /= flat, dz /= flat;
+            v.eye[0] = a.x + dx * 150.f, v.eye[1] = a.y + 260.f, v.eye[2] = a.z + dz * 150.f;
+            v.crowd = n;
+            views.push_back(v);
+        }
+        std::stable_sort(views.begin(), views.end(), [](const View& l, const View& r) { return l.crowd > r.crowd; });
+        std::vector<View> chosen;
+        for (const View& v : views)
+        {
+            const bool apart = std::all_of(chosen.begin(), chosen.end(), [&](const View& c)
+                                           { return std::hypot(c.eye[0] - v.eye[0], c.eye[2] - v.eye[2]) >= 800.f ||
+                                                    std::fabs(c.eye[1] - v.eye[1]) > 400.f; });
+            if (apart)
+                chosen.push_back(v);
+            if (chosen.size() >= 12)
+                break;
+        }
+        for (size_t i = 0; i < chosen.size(); ++i)
+        {
+            char name[64];
+            std::snprintf(name, sizeof(name), "_scenes/%s/%02d.jpg", g_mission.c_str(), int(i + 1));
+            const int ticket = g_api->ScenePhoto(chosen[i].eye, chosen[i].at, 1024, 576, PhotoPath(name).c_str());
+            ++g_shotsAsked;
+            if (ticket > 0)
+                g_shots.push_back({ticket, name});
+            else
+                ++g_shotsFailed;
+        }
+        g_api->Log("views of %s: %d asked for (%d people)", g_mission.c_str(), g_shotsAsked, int(people.size()));
+    }
+
     // Each frame: the photos taken, then the sheet told once the last one is.
     void FollowPhotos()
     {
@@ -1190,15 +1361,22 @@ namespace
         {
             Restart(g_contract);
             g_api->Log("playing the contract's mission %s", g_mission.c_str());
+            if (V5() && g_contract.mode == "purist" && g_api->Difficulty() >= 0 && g_api->Difficulty() < 3)
+                g_api->Log("a Purist contract below Professional (difficulty %d): it does not count for the streak",
+                           g_api->Difficulty());
         }
     }
 
     void OnMissionEnd()
     {
+        // Left before its end (back to the menus, the mission restarted): abandoned.
+        if (V5() && g_contract.active && !g_contract.remembered)
+            Remember("abandoned", "");
         g_instinctChosen = false;
         g_mission.clear();
         g_missionStart = 0;
         g_contract.active = false;
+        TakeBriefingKey();
     }
 
     void OnFrame(float)
@@ -1225,6 +1403,12 @@ namespace
             g_tested = true;
             TakePhotos(g_settings.test.find("again") != std::string::npos,
                        g_settings.test.find("takes") != std::string::npos);
+        }
+        if (!g_tested && g_settings.test.find("scenes") != std::string::npos &&
+            now - g_missionStart >= DWORD(std::atof(g_settings.test.c_str()) * 1000.f))
+        {
+            g_tested = true;
+            TakeScenes();
         }
         if (!g_contract.active)
         {
@@ -1262,6 +1446,28 @@ namespace
         g_api->InstinctTargets(living.data(), int(living.size()));
         g_instinctChosen = true;
 
+        // What 47 wears, against what he wore when the mission began (read two seconds in, once
+        // the level dressed him); a change counts after a second, a glance at nothing being none.
+        RequiemSuit suit;
+        const std::string wearing = g_api->HitmanSuit(&suit) ? suit.key : "";
+        if (!g_contract.suitSeen)
+        {
+            if (now - g_missionStart > 2000)
+            {
+                g_contract.startSuit = wearing;
+                g_contract.suitSeen = true;
+            }
+        }
+        else if (wearing == g_contract.startSuit)
+            g_contract.suitOff = 0;
+        else if (!g_contract.suitOff)
+            g_contract.suitOff = now;
+        else if (now - g_contract.suitOff > 1000 && !g_contract.suitChanged)
+        {
+            g_contract.suitChanged = true;
+            g_api->Log("47 changed clothes (\"%s\" to \"%s\")", g_contract.startSuit.c_str(), wearing.c_str());
+        }
+
         RequiemRating r;
         if (g_api->Rating(&r))
             for (auto& c : g_contract.complications)
@@ -1272,10 +1478,15 @@ namespace
                 case Complication::NoBodiesFound: c.broken = r.counts[REQUIEM_BODIES_FOUND] > 0; break;
                 case Complication::NeverSpotted: c.broken = r.counts[REQUIEM_SPOTTED] > 0; break;
                 case Complication::NoWitnesses: c.broken = r.counts[REQUIEM_WITNESSES] > 0; break;
+                case Complication::NoPacifications: c.broken = g_contract.knockouts > 0; break;
+                case Complication::NoDisguiseChange: c.broken = g_contract.suitChanged; break;
+                case Complication::KillOrder: c.broken = g_contract.orderBroken; break;
                 default: break;
                 }
         g_contract.complete = std::all_of(g_contract.targets.begin(), g_contract.targets.end(),
                                           [](const TargetRule& t) { return t.status == Status::Done; });
+        FollowRules();
+        TakeBriefingKey();
     }
 
     void OnActorDied(const RequiemActor* actor)
@@ -1285,13 +1496,21 @@ namespace
         RequiemDeath death;
         const bool known = g_api->ActorDeath(actor->handle, &death) != 0;
         bool target = false;
-        for (TargetRule& t : g_contract.targets)
+        for (size_t n = 0; n < g_contract.targets.size(); ++n)
         {
+            TargetRule& t = g_contract.targets[n];
             if (t.path != actor->path)
                 continue;
             target = true;
             if (t.status != Status::Pending)
                 continue;
+            // The kill order: someone listed above him still alive.
+            for (size_t above = 0; above < n; ++above)
+                if (g_contract.targets[above].status == Status::Pending && !g_contract.orderBroken)
+                {
+                    g_contract.orderBroken = true;
+                    g_api->Log("%s died before %s: out of order", t.name.c_str(), g_contract.targets[above].name.c_str());
+                }
             int method = -1;
             if (known)
                 method = death.accident ? int(Method::Accident) : MethodOfWeapon(death.weapon);
@@ -1325,6 +1544,18 @@ namespace
             return;
         ++g_contract.strayKills;
         g_api->Log("47 killed %s, who is not a target", actor->path);
+    }
+
+    // "No pacifications": anyone knocked out who is not one of the contract's targets.
+    void OnActorKnockedOut(const RequiemActor* actor)
+    {
+        if (!g_contract.active || !actor)
+            return;
+        for (const TargetRule& t : g_contract.targets)
+            if (t.path == actor->path)
+                return;
+        ++g_contract.knockouts;
+        g_api->Log("%s knocked out, who is not a target", actor->path);
     }
 
     // ------------------------------------------------------------------ the menu tab
@@ -1403,14 +1634,19 @@ namespace
 
     const char* ComplicationText(Complication c)
     {
-        static const char* const names[5][5] = {
-            {"SILENT ASSASSIN", "ONLY THE TARGETS", "NO BODIES FOUND", "NEVER SPOTTED", "NO WITNESSES"},
-            {"ASSASSIN SILENCIEUX", "CIBLES UNIQUEMENT", "AUCUN CORPS DÉCOUVERT", "JAMAIS REPÉRÉ", "AUCUN TÉMOIN"},
-            {"ASESINO SILENCIOSO", "SOLO LOS OBJETIVOS", "NINGÚN CUERPO HALLADO", "NUNCA DETECTADO", "SIN TESTIGOS"},
-            {"ASSASSINO SILENZIOSO", "SOLO GLI OBIETTIVI", "NESSUN CORPO SCOPERTO", "MAI SCOPERTO", "NESSUN TESTIMONE"},
-            {"ТИХИЙ УБИЙЦА", "ТОЛЬКО ЦЕЛИ", "ТЕЛА НЕ НАЙДЕНЫ", "НЕ ЗАМЕЧЕН", "БЕЗ СВИДЕТЕЛЕЙ"}};
+        static const char* const names[5][8] = {
+            {"SILENT ASSASSIN", "ONLY THE TARGETS", "NO BODIES FOUND", "NEVER SPOTTED", "NO WITNESSES",
+             "NO PACIFICATIONS", "NO DISGUISE CHANGE", "KILL ORDER ENFORCED"},
+            {"ASSASSIN SILENCIEUX", "CIBLES UNIQUEMENT", "AUCUN CORPS DÉCOUVERT", "JAMAIS REPÉRÉ", "AUCUN TÉMOIN",
+             "AUCUNE NEUTRALISATION", "AUCUN CHANGEMENT DE TENUE", "ORDRE D'ÉLIMINATION IMPOSÉ"},
+            {"ASESINO SILENCIOSO", "SOLO LOS OBJETIVOS", "NINGÚN CUERPO HALLADO", "NUNCA DETECTADO", "SIN TESTIGOS",
+             "NINGUNA NEUTRALIZACIÓN", "SIN CAMBIAR DE DISFRAZ", "ORDEN DE ELIMINACIÓN IMPUESTO"},
+            {"ASSASSINO SILENZIOSO", "SOLO GLI OBIETTIVI", "NESSUN CORPO SCOPERTO", "MAI SCOPERTO", "NESSUN TESTIMONE",
+             "NESSUNA NEUTRALIZZAZIONE", "NESSUN CAMBIO DI TRAVESTIMENTO", "ORDINE DI ELIMINAZIONE IMPOSTO"},
+            {"ТИХИЙ УБИЙЦА", "ТОЛЬКО ЦЕЛИ", "ТЕЛА НЕ НАЙДЕНЫ", "НЕ ЗАМЕЧЕН", "БЕЗ СВИДЕТЕЛЕЙ",
+             "БЕЗ НЕЙТРАЛИЗАЦИЙ", "БЕЗ СМЕНЫ МАСКИРОВКИ", "СТРОГИЙ ПОРЯДОК УСТРАНЕНИЯ"}};
         const int i = int(c);
-        return i >= 0 && i < 5 ? names[LanguageIndex()][i] : "?";
+        return i >= 0 && i < int(Complication::Count) ? names[LanguageIndex()][i] : "?";
     }
 
     // 0 the title, 1 47's own suit, 2 contract complete, 3 contract failed, 4 an unknown cause,
@@ -1476,8 +1712,11 @@ namespace
 
     // Top right, under the compass, while the contract's mission is played: each target, how
     // and in what he must die, ticked off as it happens; then the complications.
+    void TestStart();
+
     void OnHud(float seconds)
     {
+        TestStart();
         static float shown = 0.f;
         const Contract& c = g_contract;
         const bool on = c.valid && c.active && g_api->HudShown();
@@ -1504,10 +1743,13 @@ namespace
         std::vector<Line> lines;
         lines.push_back({failed ? Word(3) : c.complete ? Word(2) : Word(0), 15.f,
                          failed ? red : c.complete ? green : REQUIEM_RGBA(237, 84, 84, 255), NONE, 0.f});
-        for (const TargetRule& t : c.targets)
+        const bool ordered = std::any_of(c.complications.begin(), c.complications.end(),
+                                         [](const ComplicationRule& x) { return x.what == Complication::KillOrder; });
+        for (size_t n = 0; n < c.targets.size(); ++n)
         {
+            const TargetRule& t = c.targets[n];
             const Icon icon = t.status == Status::Done ? DONE : t.status == Status::Failed ? FAILED : PENDING;
-            lines.push_back({Upper(t.name), 17.f, white, icon, 7.f});
+            lines.push_back({(ordered ? std::to_string(n + 1) + ". " : std::string()) + Upper(t.name), 17.f, white, icon, 7.f});
             const std::string wear = t.anyDisguise ? Word(5) : SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel);
             lines.push_back({std::string(t.anyMethod ? Word(5) : MethodText(t.method)) + "  \xC2\xB7  " + wear, 14.f, muted, NONE, 1.f});
             if (t.status == Status::Failed)
@@ -1598,19 +1840,29 @@ namespace
 
     const char* ComplicationDetail(Complication c)
     {
-        static const char* const texts[5][5] = {
+        static const char* const texts[5][8] = {
             {"End the mission with the Silent Assassin rating.", "Kill no one but the targets.",
-             "No body may be found.", "Never be spotted.", "Leave no witness."},
+             "No body may be found.", "Never be spotted.", "Leave no witness.",
+             "Don't subdue anyone but the targets.", "Keep your starting outfit.",
+             "Eliminate the targets in the order shown on the sheet."},
             {"Terminer la mission avec le classement Assassin silencieux.", "Ne tuer personne d'autre que les cibles.",
-             "Aucun corps ne doit être découvert.", "Ne jamais être repéré.", "Ne laisser aucun témoin."},
+             "Aucun corps ne doit être découvert.", "Ne jamais être repéré.", "Ne laisser aucun témoin.",
+             "Ne neutralisez personne d'autre que les cibles.", "Vous gardez votre tenue de départ.",
+             "Éliminez les cibles dans l'ordre de la fiche."},
             {"Terminar la misión con la clasificación Asesino silencioso.", "No matar a nadie más que a los objetivos.",
-             "No debe hallarse ningún cuerpo.", "No ser detectado nunca.", "No dejar testigos."},
+             "No debe hallarse ningún cuerpo.", "No ser detectado nunca.", "No dejar testigos.",
+             "No neutralices a nadie salvo a los objetivos.", "Mantén tu ropa inicial.",
+             "Elimina a los objetivos en el orden de la ficha."},
             {"Finire la missione con la valutazione Assassino silenzioso.", "Non uccidere nessuno oltre ai bersagli.",
-             "Nessun corpo deve essere scoperto.", "Non essere mai scoperto.", "Non lasciare testimoni."},
+             "Nessun corpo deve essere scoperto.", "Non essere mai scoperto.", "Non lasciare testimoni.",
+             "Non neutralizzare nessuno oltre ai bersagli.", "Tieni il travestimento iniziale.",
+             "Elimina i bersagli nell'ordine della scheda."},
             {"Завершить миссию с рейтингом «Тихий убийца».", "Не убивать никого, кроме целей.",
-             "Ни одно тело не должно быть найдено.", "Никогда не попадаться на глаза.", "Не оставлять свидетелей."}};
+             "Ни одно тело не должно быть найдено.", "Никогда не попадаться на глаза.", "Не оставлять свидетелей.",
+             "Не обезвреживайте никого, кроме целей.", "Оставайтесь в начальной одежде.",
+             "Устраните цели в порядке, указанном в карточке."}};
         const int i = int(c);
-        return i >= 0 && i < 5 ? texts[LanguageIndex()][i] : "";
+        return i >= 0 && i < int(Complication::Count) ? texts[LanguageIndex()][i] : "";
     }
 
     // "FUSIL D'ASSAUT" gives "Fusil d'assaut": the HUD's capitals, back to a sentence's case.
@@ -1717,6 +1969,319 @@ namespace
     std::string DisguiseName(const DisguiseData& d)
     {
         return !d.title.empty() ? d.title : !d.label.empty() ? d.label : d.key;
+    }
+
+    // ------------------------------------------------------------------ the rules imposed on the game
+    //
+    // Requiem's version 5: an accepted contract binds the game too. Its mission starts when it is
+    // accepted (Accept), 47's suitcase holds its weapons and only them, Purist allows no save, the
+    // briefing's and the map's objectives are its targets and its complications, and a rule broken
+    // for good fails the mission on the game's own screen. A contract proposed, refused or gone
+    // gives all of it back to the game.
+
+    // 47's own items that bring a method (the game's item types), put in his suitcase.
+    std::vector<int> ItemTypes(Method m)
+    {
+        switch (m)
+        {
+        case Method::FiberWire: return {38};
+        case Method::Silverballer:
+        case Method::Pistol: return {2};
+        case Method::Smg: return {5};
+        case Method::Shotgun: return {7};
+        case Method::AssaultRifle: return {6};
+        case Method::Sniper: return {4};
+        case Method::Poison: return {52, 54};  // the syringes
+        case Method::Explosive: return {8, 9}; // the remote bomb and its detonator
+        default: return {};                    // an accident, a melee weapon: found on the spot
+        }
+    }
+
+    // A target as an objective of the map: "Manuel Delgado - Fiber wire, 47's suit".
+    std::string ObjectiveText(const TargetRule& t)
+    {
+        const std::string how = t.anyMethod ? Word(5) : MethodText(t.method);
+        const std::string wear = t.anyDisguise ? Word(5) : SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel);
+        return t.name + " - " + Sentence(how) + ", " + Sentence(wear);
+    }
+
+    std::string g_objectivesSent; // what the game was last given
+
+    // The objectives: the targets, then the complications, the rest of the rows hidden; given
+    // again only when they change (force: every time).
+    void Objectives(bool force)
+    {
+        if (!V5())
+            return;
+        const Contract& c = g_contract;
+        if (!c.valid || !c.accepted)
+        {
+            if (force || !g_objectivesSent.empty())
+                g_api->SetObjective(nullptr, 0, nullptr, REQUIEM_OBJECTIVE_GAME);
+            g_objectivesSent.clear();
+            return;
+        }
+        std::vector<std::pair<std::string, int>> rows;
+        for (const TargetRule& t : c.targets)
+            rows.push_back({ObjectiveText(t), t.status == Status::Done ? REQUIEM_OBJECTIVE_DONE : REQUIEM_OBJECTIVE_OPEN});
+        for (const ComplicationRule& x : c.complications)
+            rows.push_back({Sentence(ComplicationText(x.what)),
+                            c.complete && !x.broken ? REQUIEM_OBJECTIVE_DONE : REQUIEM_OBJECTIVE_OPEN});
+        std::string sent = c.mission;
+        for (const auto& row : rows)
+            sent += "|" + row.first + char('1' + row.second);
+        if (!force && sent == g_objectivesSent)
+            return;
+        g_objectivesSent = sent;
+        for (int n = 1; n <= 6; ++n)
+        {
+            const bool row = n <= int(rows.size());
+            g_api->SetObjective(c.mission.c_str(), n, row ? rows[n - 1].first.c_str() : "",
+                                row ? rows[n - 1].second : REQUIEM_OBJECTIVE_HIDDEN);
+        }
+    }
+
+    void Impose()
+    {
+        if (!V5())
+            return;
+        const Contract& c = g_contract;
+        const bool on = c.valid && c.accepted;
+        // A method left to the player leaves him his weapons too.
+        bool loadout = on && g_settings.imposeLoadout;
+        std::vector<int> types;
+        for (const TargetRule& t : c.targets)
+        {
+            loadout = loadout && !t.anyMethod;
+            for (const int type : ItemTypes(t.method))
+                if (std::find(types.begin(), types.end(), type) == types.end())
+                    types.push_back(type);
+        }
+        g_api->SetLoadout(types.data(), loadout ? int(types.size()) : -1);
+        // The Silverballer comes with its best silencer and nothing else.
+        constexpr int SILVERBALLER = 2;
+        const bool silverballer = loadout && std::find(types.begin(), types.end(), SILVERBALLER) != types.end();
+        g_api->SetUpgrades(SILVERBALLER, silverballer ? 1ull << REQUIEM_UPGRADE_SILENCER2 : REQUIEM_UPGRADES_PLAYER);
+        const bool purist = on && c.mode == "purist";
+        g_api->SetSaveLimit(purist ? 0 : REQUIEM_SAVES_GAME);
+        Objectives(true);
+        std::string items;
+        for (const int type : types)
+            items += " " + std::to_string(type);
+        g_api->Log("rules: suitcase %s, saves %s", loadout ? ("imposed:" + items).c_str() : "free", purist ? "none" : "the game's");
+    }
+
+    // What broke the contract: its targets not killed as asked, its complications not held. For
+    // good: those nothing can mend (Silent Assassin and "no witnesses" can: a witness dealt with,
+    // a tape taken).
+    std::string BreakReason(const Contract& c, bool forGood)
+    {
+        std::string reason;
+        for (const TargetRule& t : c.targets)
+            if (t.status == Status::Failed)
+            {
+                // What went wrong, asked -> done: "Manuel Delgado (Poison -> Unknown)". Plain signs: the
+                // game's font, which shows this reason, has neither an arrow nor a middle dot.
+                std::string what;
+                if (t.byOther || !(t.anyMethod || Satisfies(t.method, t.usedMethod)))
+                    what = Sentence(t.anyMethod ? Word(5) : MethodText(t.method)) + " -> " +
+                           Sentence(t.usedMethod >= 0 && !t.byOther ? MethodText(Method(t.usedMethod)) : Word(4));
+                if (!t.anyDisguise && t.usedDisguiseKey != t.disguise)
+                    what += (what.empty() ? "" : " / ") +
+                            Sentence(SuitText(t.disguise, t.disguiseTitle, t.disguiseLabel)) + " -> " +
+                            Sentence(SuitText(t.usedDisguiseKey, t.usedDisguise, ""));
+                reason += (reason.empty() ? "" : ", ") + t.name + (what.empty() ? "" : " (" + what + ")");
+            }
+        for (const auto& x : c.complications)
+            if (x.broken && !(forGood && (x.what == Complication::SilentAssassin || x.what == Complication::NoWitnesses)))
+                reason += (reason.empty() ? "" : ", ") + Sentence(ComplicationText(x.what));
+        return reason;
+    }
+
+    // Every frame of the contract's mission: the objectives ticked off, and the mission failed a
+    // moment after a rule broke for good ("Contract failed: Manuel Delgado" under the game's
+    // "Mission failed").
+    void FollowRules()
+    {
+        if (!V5())
+            return;
+        Objectives(false);
+        Contract& c = g_contract;
+        const std::string reason = BreakReason(c, true);
+        if (!g_settings.failOnBreak || c.failSent || reason.empty())
+            return;
+        const DWORD now = GetTickCount();
+        if (!c.brokenAt)
+            c.brokenAt = now;
+        if (now - c.brokenAt < 1500)
+            return;
+        const std::string text = Sentence(Word(3)) + (LanguageIndex() == 1 ? " : " : ": ") + reason;
+        if (g_api->FailMission(text.c_str()))
+        {
+            c.failSent = true;
+            g_api->Log("mission failed: %s", reason.c_str());
+        }
+    }
+
+    // B, the game's briefing page in a mission: the roulette's sheet instead while the contract's
+    // mission is played, since the game's page knows nothing of the contract; the sheet shows where
+    // it stands. Given back to the game as soon as that mission ends.
+    constexpr int BRIEFING_KEY = 'B';
+    bool g_briefingKey = false;
+
+    void TakeBriefingKey()
+    {
+        if (!V5())
+            return;
+        const bool want = g_contract.active;
+        if (want == g_briefingKey)
+            return;
+        if (g_api->ReserveKey(BRIEFING_KEY, want ? 1 : 0) || !want)
+        {
+            g_briefingKey = want;
+            g_window.SetCloseKey(want ? BRIEFING_KEY : 0);
+            g_api->Log("B %s", want ? "opens the roulette's sheet" : "given back to the game");
+        }
+    }
+
+    void OnKeyPressed(int vk)
+    {
+        if (vk == BRIEFING_KEY && g_briefingKey)
+            g_window.Open(!g_window.IsOpen());
+    }
+
+    // The automated test of a contract's start (settings.ini, test=15 start M01): in the game's
+    // menus, 15 s after the mod loaded (the profile is loaded by then), a contract drawn for that
+    // mission and accepted, which starts it.
+    DWORD g_loadedAt = 0;
+    bool g_startTested = false;
+
+    void TestStart()
+    {
+        const size_t at = g_settings.test.find("start");
+        if (g_startTested || at == std::string::npos || !g_mission.empty() || g_api->InMission() ||
+            GetTickCount() - g_loadedAt < DWORD(std::atof(g_settings.test.c_str()) * 1000.f))
+            return;
+        g_startTested = true;
+        std::istringstream words(g_settings.test.substr(at + 5));
+        std::string id;
+        words >> id;
+        // "start M11 silverballer": a contract where the Silverballer is asked for.
+        const bool silverballer = g_settings.test.find("silverballer") != std::string::npos;
+        for (int i = 0; i < 3000; ++i)
+        {
+            g_contract = Contract{};
+            if (Draw() && (id.empty() || g_contract.mission == id) &&
+                (!silverballer || std::any_of(g_contract.targets.begin(), g_contract.targets.end(), [](const TargetRule& t)
+                                              { return !t.anyMethod && t.method == Method::Silverballer; })))
+                break;
+        }
+        g_api->Log("test: contract drawn for %s, accepted", g_contract.mission.c_str());
+        Accept();
+    }
+
+    // ------------------------------------------------------------------ the history
+    //
+    // Each contract played to its end (history.txt): when, which mission, the mode, the
+    // difficulty, success, failed or abandoned, and why. The Purist streak counts its contracts
+    // fulfilled in a row on Professional.
+
+    struct Played
+    {
+        std::string date;      // "2026-12-07 21:40", local time
+        std::string mission, mode, result, reason;
+        int difficulty = -1;
+    };
+    std::vector<Played> g_history;
+    int g_streak = 0, g_bestStreak = 0;
+
+    void Streaks()
+    {
+        g_streak = g_bestStreak = 0;
+        for (const Played& p : g_history)
+        {
+            if (p.mode != "purist")
+                continue;
+            g_streak = p.result == "success" && p.difficulty == 3 ? g_streak + 1 : 0;
+            g_bestStreak = std::max(g_bestStreak, g_streak);
+        }
+    }
+
+    void LoadHistory()
+    {
+        std::string text;
+        if (!ReadText(g_folder + L"\\history.txt", text))
+            return;
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const auto f = Split(line, '\t');
+            if (f.size() < 5)
+                continue;
+            Played p;
+            p.date = f[0];
+            p.mission = f[1];
+            p.mode = f[2];
+            p.difficulty = std::atoi(f[3].c_str());
+            p.result = f[4];
+            p.reason = f.size() > 5 ? f[5] : "";
+            g_history.push_back(p);
+        }
+        Streaks();
+    }
+
+    void Remember(const char* result, const std::string& reason)
+    {
+        Contract& c = g_contract;
+        if (c.remembered)
+            return;
+        c.remembered = true;
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        char date[32];
+        sprintf_s(date, "%04u-%02u-%02u %02u:%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+        Played p;
+        p.date = date;
+        p.mission = c.mission;
+        p.mode = c.mode;
+        p.difficulty = g_api->Difficulty();
+        p.result = result;
+        p.reason = reason;
+        std::replace(p.reason.begin(), p.reason.end(), '\t', ' ');
+        std::replace(p.reason.begin(), p.reason.end(), '\n', ' ');
+        g_history.push_back(p);
+        std::ofstream out(g_folder + L"\\history.txt", std::ios::binary | std::ios::app);
+        out << p.date << '\t' << p.mission << '\t' << p.mode << '\t' << p.difficulty << '\t' << p.result << '\t' << p.reason << '\n';
+        Streaks();
+        g_api->Log("contract %s: %s%s%s (Purist streak %d)", c.mission.c_str(), result, reason.empty() ? "" : ", ",
+                   reason.c_str(), g_streak);
+    }
+
+    // The mission ended (version 5): the exit reached, or failed.
+    void OnMissionOutcome(int completed, const char* reason)
+    {
+        Contract& c = g_contract;
+        if (!c.active)
+            return;
+        if (!completed)
+        {
+            Remember("failed", c.failSent ? BreakReason(c, false) : reason ? reason : "");
+            return;
+        }
+        // Silent Assassin, judged now that the mission is over.
+        RequiemRating r;
+        if (g_api->Rating(&r))
+            for (auto& x : c.complications)
+                if (x.what == Complication::SilentAssassin)
+                    x.broken = !r.silentAssassin;
+        std::string why = BreakReason(c, false);
+        for (const TargetRule& t : c.targets)
+            if (t.status == Status::Pending)
+                why += (why.empty() ? "" : " \xC2\xB7 ") + t.name;
+        Remember(why.empty() ? "success" : "failed", why);
     }
 
     // ------------------------------------------------------------------ the contract code
@@ -1830,6 +2395,7 @@ namespace
         ++g_draws;
         g_codeError.clear();
         SaveContract();
+        Impose();
         g_api->Log("contract loaded from a code for %s (%u targets)", mission.c_str(), unsigned(c.targets.size()));
     }
 
@@ -1845,7 +2411,7 @@ namespace
     std::string DifficultyJson(const Contract& c)
     {
         static const float methodWeights[] = {1.5f, 0.5f, 0.5f, 0.8f, 0.8f, 0.8f, 1.0f, 1.5f, 1.5f, 2.0f, 1.5f};
-        static const float complicationWeights[] = {3.f, 1.f, 1.f, 2.f, 1.5f};
+        static const float complicationWeights[] = {3.f, 1.f, 1.f, 2.f, 1.5f, 1.5f, 2.f, 1.5f};
         float total = 0.f;
         std::vector<Weight> weights;
         for (const TargetRule& t : c.targets)
@@ -1887,6 +2453,7 @@ namespace
         for (size_t i = 0; i < missions.size(); ++i)
             j += std::string(i ? "," : "") + "{\"id\":" + Json(missions[i].id) + ",\"title\":" + Json(missions[i].title) +
                  ",\"number\":" + std::to_string(MissionNumber(missions[i].id)) +
+                 ",\"image\":" + Json(SceneUrl(missions[i].id)) +
                  ",\"active\":" + Bool(!s.missionsOff.count(missions[i].id)) + "}";
         j += "]";
 
@@ -1897,7 +2464,7 @@ namespace
         j += ",\"current\":" + (g_mission.empty() ? std::string("null") : "{\"title\":" + Json(current.empty() ? g_mission : current) + "}");
 
         j += ",\"mission\":" + (c.valid ? "{\"id\":" + Json(c.mission) + ",\"title\":" + Json(TitleOf(c.mission, c.title)) + ",\"number\":" +
-                                              std::to_string(MissionNumber(c.mission)) + "}"
+                                              std::to_string(MissionNumber(c.mission)) + ",\"image\":" + Json(SceneUrl(c.mission)) + "}"
                                         : std::string("null"));
         j += ",\"contractMode\":" + (c.valid ? Json(c.mode) : std::string("null"));
         j += ",\"draw\":" + std::to_string(g_draws);
@@ -1928,7 +2495,10 @@ namespace
                 disguise = t.disguise.empty() ? OwnSuitJson()
                                               : "{\"name\":" + Json(!t.disguiseTitle.empty() ? t.disguiseTitle : t.disguiseLabel) +
                                                     ",\"suit\":false,\"photo\":" + Json(PhotoUrl(SuitPhoto(c.mission, t.disguise))) + "}";
-            j += std::string(i ? "," : "") + "{\"name\":" + Json(t.name) + ",\"fromGame\":" + Bool(fromGame) +
+            const bool ordered = std::any_of(c.complications.begin(), c.complications.end(),
+                                             [](const ComplicationRule& x) { return x.what == Complication::KillOrder; });
+            j += std::string(i ? "," : "") + "{\"name\":" + Json((ordered ? std::to_string(i + 1) + ". " : std::string()) + t.name) +
+                 ",\"fromGame\":" + Bool(fromGame) +
                  ",\"photo\":" + Json(PhotoUrl(PersonPhoto(c.mission, t.path))) +
                  ",\"status\":" + Json(status) + ",\"detail\":" + Json(detail) +
                  ",\"method\":" + (t.anyMethod ? std::string("null") : MethodJson(t.method)) + ",\"disguise\":" + disguise + "}";
@@ -1980,16 +2550,7 @@ namespace
         j += ",\"codeError\":" + Json(g_codeError);
 
         // Broken: a target not killed as asked, or a complication not held.
-        std::string reason;
-        if (c.active)
-        {
-            for (const TargetRule& t : c.targets)
-                if (t.status == Status::Failed)
-                    reason += (reason.empty() ? "" : " \xC2\xB7 ") + t.name;
-            for (const auto& x : c.complications)
-                if (x.broken)
-                    reason += (reason.empty() ? "" : " \xC2\xB7 ") + Sentence(ComplicationText(x.what));
-        }
+        const std::string reason = c.active ? BreakReason(c, false) : std::string();
         j += ",\"broken\":" + std::string(Bool(!reason.empty()));
         j += ",\"reason\":" + Json(reason);
 
@@ -2000,7 +2561,23 @@ namespace
              Json(s.language) + ",\"targetsMin\":" + std::to_string(s.targetsMin) + ",\"targetsMax\":" +
              std::to_string(s.targetsMax) + ",\"complications\":" + std::to_string(s.complications) +
              ",\"families\":[" + families + "],\"setMethod\":" + Bool(s.setMethod != 0) + ",\"setDisguise\":" +
-             Bool(s.setDisguise != 0) + ",\"allowSuit\":" + Bool(s.allowSuit != 0) + ",\"gameTargets\":" + Bool(s.gameTargets != 0) + ",\"hud\":" + Bool(s.hud != 0) + "}";
+             Bool(s.setDisguise != 0) + ",\"allowSuit\":" + Bool(s.allowSuit != 0) + ",\"gameTargets\":" + Bool(s.gameTargets != 0) + ",\"hud\":" + Bool(s.hud != 0) +
+             ",\"startMission\":" + Bool(s.startMission != 0) + ",\"imposeLoadout\":" + Bool(s.imposeLoadout != 0) +
+             ",\"failOnBreak\":" + Bool(s.failOnBreak != 0) + "}";
+        j += ",\"update\":" + Update::StateJson();
+        // Requiem's version 5: the contract binds the game (the settings above that say so).
+        j += ",\"campaign\":" + std::string(Bool(V5()));
+
+        // The last contracts played, the latest first, and the Purist streak.
+        j += ",\"history\":{\"streak\":" + std::to_string(g_streak) + ",\"best\":" + std::to_string(g_bestStreak) + ",\"entries\":[";
+        for (size_t i = 0; i < g_history.size() && i < 8; ++i)
+        {
+            const Played& p = g_history[g_history.size() - 1 - i];
+            j += std::string(i ? "," : "") + "{\"date\":" + Json(p.date) + ",\"mission\":" + Json(TitleOf(p.mission, p.mission)) +
+                 ",\"number\":" + std::to_string(MissionNumber(p.mission)) + ",\"mode\":" + Json(p.mode) +
+                 ",\"result\":" + Json(p.result) + ",\"reason\":" + Json(p.reason) + "}";
+        }
+        j += "]}";
         j += ",\"families\":[";
         for (int i = 0; i < FAMILY_COUNT; ++i)
             j += std::string(i ? "," : "") + Json(SheetText(i));
@@ -2096,9 +2673,16 @@ namespace
             s.hud = on;
         else if (key == "sounds")
             s.sounds = on;
+        else if (key == "startMission")
+            s.startMission = on;
+        else if (key == "imposeLoadout")
+            s.imposeLoadout = on;
+        else if (key == "failOnBreak")
+            s.failOnBreak = on;
         else
             return;
         SaveSettings();
+        Impose();
     }
 
     // The sheet's thread.
@@ -2126,6 +2710,10 @@ namespace
         }
         else if (action == "setting")
             ApplySetting(json);
+        else if (action == "update_install")
+            Update::Install();
+        else if (action == "update_page")
+            Update::OpenPage();
         else
             return;
         g_window.Push();
@@ -2185,18 +2773,34 @@ REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, R
     strcpy_s(info->author, sizeof(info->author), "Stenda Group");
     strcpy_s(info->version, sizeof(info->version), ROULETTE_VERSION);
     g_folder = Widen(api->ModFolder());
+    Update::ApplyPending(g_folder); // before the sheet serves its page
     g_gameLanguage = api->Language();
     LoadSettings();
     LoadContract();
+    LoadHistory();
+
+    g_loadedAt = GetTickCount();
 
     // Every event under the lock the sheet's thread shares, and the sheet told when the contract moved.
     events->OnMissionStart = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); TitlesFromGame(); OnMissionStart(); PushIfChanged(); };
     events->OnMissionEnd = [] { std::lock_guard lock(g_lock); OnMissionEnd(); PushIfChanged(); };
     events->OnFrame = [](float seconds) { std::lock_guard lock(g_lock); OnFrame(seconds); PushIfChanged(); };
     events->OnActorDied = [](const RequiemActor* actor) { std::lock_guard lock(g_lock); OnActorDied(actor); PushIfChanged(); };
+    events->OnActorKnockedOut = [](const RequiemActor* actor) { std::lock_guard lock(g_lock); OnActorKnockedOut(actor); };
     events->OnHud = [](float seconds) { std::lock_guard lock(g_lock); OnHud(seconds); };
     events->OnMenu = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); OnMenu(); };
     events->OnMainMenuButton = OnMainMenuButton;
+    // Version 5's events exist in Requiem's own copy of RequiemEvents only from that version on.
+    if (api->version >= 5)
+    {
+        events->OnMissionOutcome = [](int completed, const char* reason)
+        {
+            std::lock_guard lock(g_lock);
+            OnMissionOutcome(completed, reason);
+            g_window.Push();
+        };
+        events->OnKeyPressed = [](int vk) { std::lock_guard lock(g_lock); OnKeyPressed(vk); };
+    }
 
     g_button = api->MainMenuButton("Roulette");
     if (g_button < 0)
@@ -2211,5 +2815,7 @@ REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, R
     params.installQuestion = L"RouletteBM's sheet needs the Microsoft Edge WebView2 Runtime, which is missing.\n\nInstall it now?";
     params.installFailed = L"The WebView2 Runtime could not be installed: the roulette's sheet will not show.";
     g_window.Start(std::move(params));
+    if (g_settings.checkUpdates)
+        Update::Check([] { g_window.Push(); });
     return 1;
 }

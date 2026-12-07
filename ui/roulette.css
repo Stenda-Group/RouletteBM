@@ -496,6 +496,45 @@ kbd {
 
 .switch .txt { font-weight: inherit; }
 
+/* The last contracts: the home's right side (none on a narrow screen). */
+.history { position: absolute; right: 36px; bottom: 28px; z-index: 1; width: 440px; }
+.history[hidden] { display: none; }
+@media (max-width: 1360px) { .history { display: none; } }
+.history__list { list-style: none; display: grid; gap: 4px; }
+.history__entry {
+  display: grid; grid-template-columns: 26px 1fr auto auto auto; align-items: baseline; gap: 12px;
+  padding: 7px 12px; background: rgba(20,20,24,.72); border-left: 3px solid var(--grey-2); font-size: 13px;
+}
+.history__entry--success { border-left-color: #4dd173; }
+.history__entry--failed { border-left-color: var(--red); }
+.history__number { font-weight: 700; color: var(--grey); }
+.history__mission { color: var(--white); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history__mode, .history__date { font-size: 12px; color: var(--grey); white-space: nowrap; }
+.history__result { font-size: 11px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; white-space: nowrap; }
+.history__entry--success .history__result { color: #4dd173; }
+.history__entry--failed .history__result { color: var(--red); }
+.history__entry--abandoned .history__result { color: var(--grey); }
+.history__best { font-size: 12px; color: var(--grey); margin-top: 6px; }
+.history__best:empty { display: none; }
+
+/* A new version: announced at the top of the home, as in Roulette 47. */
+.update {
+  position: absolute; top: 18px; right: 22px; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 8px 8px 8px 14px; max-width: 540px;
+  border: 1px solid rgba(63, 207, 106, .55); background: rgba(12, 28, 18, .92);
+  animation: rise .6s backwards var(--curve);
+}
+.update[hidden] { display: none; }
+.update__icon { width: 20px; height: 20px; color: #4dd173; flex: none; }
+.update__text { font-size: 14px; font-weight: 700; flex: 1; min-width: 200px; }
+.update--downloading .update__icon { animation: beat 1s infinite; }
+@keyframes beat { 50% { opacity: .35; } }
+.update--error { border-color: var(--red); background: rgba(40, 8, 12, .92); }
+.update--error .update__icon { color: var(--red); }
+.update .button[hidden] { display: none; }
+.button--small { height: 34px; padding: 0 14px; font-size: 12px; }
+
 /* Contract code (home) */
 .home__buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .code { display: flex; gap: 8px; align-items: stretch; }
@@ -567,8 +606,8 @@ kbd {
 @keyframes fill { from { transform: scaleX(0); opacity: 0; } }
 .difficulty__weights { font-size: 12px; color: var(--grey); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Blood Money: no image of the game is shown. The mosaic shows the missions, numbered in the
-   campaign's order, and the banner the drawn mission's number in large. */
+/* The mosaic shows the missions, numbered in the campaign's order, over a view of each taken
+   in the game; the banner the drawn mission's view, or its number in large without one. */
 .home__mosaic div.text {
   opacity: 1;
   display: flex; flex-direction: column; justify-content: flex-end; gap: 4px;
@@ -577,6 +616,9 @@ kbd {
   box-shadow: inset 0 0 0 1px var(--line);
 }
 .home__mosaic div.text b { font-size: 54px; font-weight: 700; line-height: 1; color: rgba(225, 10, 30, .5); }
+.home__mosaic div.text--image { background-size: cover; background-position: center; }
+.home__mosaic div.text--image b { font-size: 34px; color: rgba(225, 10, 30, .85); }
+.home__mosaic div.text--image span { color: rgba(255, 255, 255, .7); }
 .home__mosaic div.text span {
   font-size: 15px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
   color: rgba(255, 255, 255, .42); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -587,3 +629,5 @@ kbd {
   color: rgba(255, 255, 255, .045); pointer-events: none;
 }
 .banner--rolling .banner__number { filter: blur(2px); }
+.banner--image .banner__number { display: none; }
+.banner--rolling .banner__backdrop { transition: none; filter: blur(2px); }

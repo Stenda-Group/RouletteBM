@@ -49,6 +49,8 @@ namespace
     {
         Window::Params* params = nullptr;
         std::atomic<bool>* open = nullptr;
+        std::atomic<int>* closeKey = nullptr;
+        bool closeHeld = false; // that key down at the last look, or at the opening
 
         HWND hwnd = nullptr;
         ComPtr<IDCompositionDevice> composition;
@@ -251,6 +253,8 @@ namespace
         SendState(e);
 
         const HWND game = Game(e);
+        // The key that opened it may still be down: it closes only once pressed again.
+        e.closeHeld = true;
         if (open)
             TakeInput(e);
         else
@@ -352,6 +356,16 @@ namespace
                 else if (!e->away && game && front == game && !IsIconic(game))
                     TakeInput(*e);
             }
+            // The close key pressed again, game or sheet in front.
+            const int key = *e->closeKey;
+            const bool held = key && (GetAsyncKeyState(key) & 0x8000) != 0;
+            if (held && !e->closeHeld && *e->open && !e->away && (front == game || front == e->hwnd))
+            {
+                e->closeHeld = true;
+                Toggle(*e, false);
+                return 0;
+            }
+            e->closeHeld = held;
             Place(*e);
             return 0;
         }
@@ -605,6 +619,7 @@ void Window::Loop()
     static State state;
     state.params = &m_params;
     state.open = &m_open;
+    state.closeKey = &m_closeKey;
     g_state = &state;
 
     WNDCLASSEXW wc{sizeof(wc)};

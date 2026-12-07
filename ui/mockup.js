@@ -17,7 +17,7 @@
     { id: 'M10', title: 'A House of Cards', number: 10 },
     { id: 'M11', title: 'A Dance with the Devil', number: 11 },
     { id: 'M12', title: 'Amendment XXV', number: 12 },
-  ].map((m) => ({ ...m, active: true }));
+  ].map((m) => ({ ...m, active: true, image: `photos/${m.id}/scene.webp` })); // the view taken in the game
 
   // A Vintage Year, as recorded, with the photos taken in the game (ui/photos).
   const FACE = (path) => 'photos/M01/people/Characters.' + path + '.webp';
@@ -52,6 +52,9 @@
     { key: 'silent_assassin', title: 'Silent Assassin', detail: 'The mission ends with the Silent Assassin rating.' },
     { key: 'no_bodies', title: 'No bodies found', detail: 'Nobody finds a body.' },
     { key: 'never_spotted', title: 'Never spotted', detail: 'Nobody sees through your disguise.' },
+    { key: 'no_pacifications', title: 'No pacifications', detail: "Don't subdue anyone but the targets." },
+    { key: 'no_disguise_change', title: 'No disguise change', detail: 'Keep your starting outfit.' },
+    { key: 'kill_order', title: 'Kill order enforced', detail: 'Eliminate the targets in the order shown on the sheet.' },
   ];
 
   const pick = (list) => list[Math.floor(Math.random() * list.length)];
@@ -79,8 +82,10 @@
     settings: {
       mode: new URLSearchParams(location.search).get('mode') || 'assassin', sounds: false, language: 'game', targetsMin: 1, targetsMax: 3, complications: 1,
       families: [true, true, true, true, true], setMethod: true, setDisguise: true, allowSuit: true, gameTargets: false,
-      hud: true,
+      hud: true, startMission: true, imposeLoadout: true, failOnBreak: true,
     },
+    campaign: true,
+    history: { streak: 0, best: 0, entries: [] },
     families: FAMILIES,
     familyKeys: FAMILY_KEYS,
   };
