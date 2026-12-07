@@ -50,6 +50,7 @@ namespace
         Window::Params* params = nullptr;
         std::atomic<bool>* open = nullptr;
         std::atomic<int>* closeKey = nullptr;
+        std::atomic<DWORD>* closedAt = nullptr; // GetTickCount() of the last closing
         bool closeHeld = false; // that key down at the last look, or at the opening
 
         HWND hwnd = nullptr;
@@ -259,6 +260,7 @@ namespace
             TakeInput(e);
         else
         {
+            *e.closedAt = GetTickCount();
             if (game && !lostFocus && GetForegroundWindow() == e.hwnd)
                 SetForegroundWindow(game);
             g_keepGameActive = false;
@@ -620,6 +622,7 @@ void Window::Loop()
     state.params = &m_params;
     state.open = &m_open;
     state.closeKey = &m_closeKey;
+    state.closedAt = &m_closedAt;
     g_state = &state;
 
     WNDCLASSEXW wc{sizeof(wc)};

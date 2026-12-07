@@ -1155,6 +1155,13 @@ namespace
     // The same photo from other sides, for tools/collect_photos.py to keep the one where nothing
     // stands in front of the person: ui\photos\_takes\<photo>~<n>.jpg.
     constexpr float TAKE_ANGLES[] = {0.45f, -0.45f, 0.9f, -0.9f}; // radians around the person
+    // Faces also from below (Requiem 6, ActorPhotoAngle): the game does not say where a face
+    // looks, and a head bowed over a table or a counter shows only its top from the front.
+    struct Angle
+    {
+        float yaw, pitch; // radians
+    };
+    constexpr Angle LOW_ANGLES[] = {{0.f, 0.4f}, {0.f, 0.7f}, {0.45f, 0.5f}, {-0.45f, 0.5f}};
 
     std::string TakePhoto(const std::string& photo, int n)
     {
@@ -1172,6 +1179,16 @@ namespace
             const std::string take = TakePhoto(photo, n + 1);
             const int ticket = g_api->ActorPhotoFrom(handle, framing, TAKE_ANGLES[n], face ? FACE_WIDTH : BODY_WIDTH,
                                                      face ? FACE_HEIGHT : BODY_HEIGHT, PhotoPath(take).c_str());
+            if (ticket > 0)
+                ++g_shotsAsked, g_shots.push_back({ticket, take});
+        }
+        if (!face || g_api->version < 6 || !g_api->ActorPhotoAngle)
+            return;
+        for (int n = 0; n < int(std::size(LOW_ANGLES)); ++n)
+        {
+            const std::string take = TakePhoto(photo, int(std::size(TAKE_ANGLES)) + n + 1);
+            const int ticket = g_api->ActorPhotoAngle(handle, framing, LOW_ANGLES[n].yaw, LOW_ANGLES[n].pitch,
+                                                      FACE_WIDTH, FACE_HEIGHT, PhotoPath(take).c_str());
             if (ticket > 0)
                 ++g_shotsAsked, g_shots.push_back({ticket, take});
         }
@@ -2152,8 +2169,10 @@ namespace
 
     void OnKeyPressed(int vk)
     {
-        if (vk == BRIEFING_KEY && g_briefingKey)
-            g_window.Open(!g_window.IsOpen());
+        // B only opens: the sheet closes itself on B (SetCloseKey), and gives the game the front
+        // back with B still down, which the game reads as a new press: not within half a second.
+        if (vk == BRIEFING_KEY && g_briefingKey && !g_window.IsOpen() && g_window.SinceClosed() > 500)
+            g_window.Open(true);
     }
 
     // The automated test of a contract's start (settings.ini, test=15 start M01): in the game's

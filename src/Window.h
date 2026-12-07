@@ -36,6 +36,8 @@ public:
     // A key that also closes the sheet (the one that opened it), 0 none: read from the keyboard
     // itself, since neither the game (no longer in front) nor the page is sure to get it.
     void SetCloseKey(int vk) { m_closeKey = vk; }
+    // Milliseconds since the sheet was last closed (a large number if never).
+    DWORD SinceClosed() const { return GetTickCount() - m_closedAt; }
 
 private:
     void Loop();
@@ -45,4 +47,5 @@ private:
     std::atomic<HWND> m_hwnd = nullptr;
     std::atomic<bool> m_open = false;
     std::atomic<int> m_closeKey = 0;
+    std::atomic<DWORD> m_closedAt = GetTickCount() - 60000;
 };
