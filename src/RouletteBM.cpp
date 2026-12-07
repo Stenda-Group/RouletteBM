@@ -34,6 +34,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
@@ -195,10 +197,21 @@ namespace
         }
     }
 
-    // A quiet method, for the Purist mode: nothing heard, nothing that shoots.
-    bool Quiet(Method m)
+    // Each mode's methods, as in Roulette 47. Assassin: 47's own tools, the Silverballer and the fiber
+    // wire, or a poison or an accident found on the spot. Purist: nothing heard and nothing that
+    // shoots, the fiber wire, a poison, an accident. Freestyle: the families ticked in the settings.
+    std::vector<Method> ModeMethods(const std::string& mode)
     {
-        return m == Method::FiberWire || m == Method::Melee || m == Method::Poison || m == Method::Accident;
+        if (mode == "purist")
+            return {Method::FiberWire, Method::Poison, Method::Accident};
+        if (mode == "freestyle")
+        {
+            std::vector<Method> all;
+            for (int i = 0; i < int(Method::Count); ++i)
+                all.push_back(Method(i));
+            return all;
+        }
+        return {Method::Silverballer, Method::FiberWire, Method::Accident, Method::Poison};
     }
 
     const char* ComplicationKey(Complication c)
@@ -275,6 +288,7 @@ namespace
         int complications = 1;          // at most
         int families[FAMILY_COUNT] = {1, 1, 1, 1, 1}; // Freestyle
         int setMethod = 1, setDisguise = 1;           // Freestyle
+        int allowSuit = 1;              // Freestyle: 47's own suit may come out of the draw
         int gameTargets = 0;            // only the mission's own targets
         std::set<std::string> missionsOff; // missions the draw leaves out
         std::string test;       // "8" or "8 kill": the first target brought before 47 (or killed) 8 s in
@@ -286,6 +300,7 @@ namespace
     Window g_window;
     int g_draws = 0;               // contracts drawn: tells the sheet to animate
     std::string g_codeError;       // the last code loaded that was refused
+    std::map<std::string, std::string> g_titles; // the missions' titles in the game's words ("UN CRU STUPEFIANT")
 
     void LoadSettings()
     {
@@ -326,12 +341,16 @@ namespace
                 s.setMethod = number != 0;
             else if (key == "set_disguise")
                 s.setDisguise = number != 0;
+            else if (key == "allow_suit")
+                s.allowSuit = number != 0;
             else if (key == "game_targets")
                 s.gameTargets = number != 0;
             else if (key == "missions_off")
+            {
                 for (const std::string& id : Split(value, ','))
                     if (!id.empty())
                         s.missionsOff.insert(id);
+            }
             else if (key == "test")
                 s.test = value;
         }
@@ -356,6 +375,7 @@ namespace
         text += "families=" + families + "\n";
         text += "set_method=" + std::to_string(s.setMethod) + "\n";
         text += "set_disguise=" + std::to_string(s.setDisguise) + "\n";
+        text += "allow_suit=" + std::to_string(s.allowSuit) + "\n";
         text += "game_targets=" + std::to_string(s.gameTargets) + "\n";
         text += "missions_off=" + off + "\n";
         if (!g_settings.test.empty())
@@ -491,12 +511,22 @@ namespace
 
     bool g_instinctChosen = false;          // Instinct shows the contract's targets
 
-    // "M01\M01_main.gms" gives "M01".
+    // The tutorial (M00, Death of a Showman) and the campaign's ending (M13, Requiem) are no
+    // contracts: the roulette ignores them altogether (no draw, no record, no photo, no HUD).
+    bool NotAMission(const std::string& id)
+    {
+        return id == "M00" || id == "M13";
+    }
+
+    // "M01\M01_main.gms" gives "M01"; the tutorial's and Requiem's scenes give nothing.
     std::string MissionOfScene(const std::string& scene)
     {
         if (scene.size() >= 3 && (scene[0] == 'M' || scene[0] == 'm') && scene[1] >= '0' && scene[1] <= '9' &&
             scene[2] >= '0' && scene[2] <= '9')
-            return "M" + scene.substr(1, 2);
+        {
+            const std::string id = "M" + scene.substr(1, 2);
+            return NotAMission(id) ? std::string() : id;
+        }
         return {};
     }
 
@@ -509,6 +539,29 @@ namespace
         return MissionOfScene(scene);
     }
 
+    // The mission's title as the game writes it in its menus, in its language; the code's English
+    // title until the game's texts were read once (TitlesFromGame, on the game's thread).
+    std::string TitleOf(const std::string& id, const std::string& fallback)
+    {
+        const auto it = g_titles.find(id);
+        return it != g_titles.end() ? it->second : fallback;
+    }
+
+    // "/AllLevels/Interface/LevelNames/M08" of the game's texts: the names its menus give the
+    // missions. Read from the main menu (the frontend's texts) or a mission (its own).
+    void TitlesFromGame()
+    {
+        if (!g_api->GameText)
+            return;
+        for (const Builtin& b : BUILTIN)
+        {
+            char text[160] = {};
+            if (g_api->GameText("AllLevels/Interface/LevelNames", b.id, text, sizeof(text)) && text[0] &&
+                std::string(text) != b.id)
+                g_titles[b.id] = text;
+        }
+    }
+
     std::vector<MissionInfo> Missions()
     {
         std::vector<MissionInfo> list;
@@ -516,14 +569,14 @@ namespace
         {
             MissionData m;
             if (Load(b.id, m))
-                list.push_back({m.id, m.title});
+                list.push_back({m.id, TitleOf(m.id, m.title)});
         }
         // A mission recorded on this PC that the code does not know.
         if (!g_mission.empty() && std::none_of(list.begin(), list.end(), [](const MissionInfo& i) { return i.id == g_mission; }))
         {
             MissionData m;
             if (Load(g_mission, m))
-                list.push_back({m.id, m.title});
+                list.push_back({m.id, TitleOf(m.id, m.title)});
         }
         return list;
     }
@@ -573,7 +626,7 @@ namespace
     {
         MissionData m;
         Load(c.mission, m);
-        c.title = m.title;
+        c.title = TitleOf(c.mission, m.title);
         Relabel(c, m);
     }
 
@@ -663,31 +716,34 @@ namespace
         return p.kind == REQUIEM_TARGET || p.kind == REQUIEM_OPTIONAL_TARGET || p.fromGame;
     }
 
-    // Clothes for a target: 47's own suit, or clothes someone else than him would give 47.
-    std::string DrawDisguise(const MissionData& m, const PersonData& p)
+    // Clothes for a target (Freestyle): 47's own suit if the settings allow it, or clothes someone
+    // else than him would give 47. None to draw: false (the target takes any clothes).
+    bool DrawDisguise(const MissionData& m, const PersonData& p, bool allowSuit, std::string& out)
     {
-        std::vector<std::string> choices{""};
+        std::vector<std::string> choices;
+        if (allowSuit)
+            choices.push_back("");
         for (const DisguiseData& d : m.disguises)
             if (std::any_of(m.people.begin(), m.people.end(),
                             [&](const PersonData& o) { return o.suit == d.key && o.path != p.path; }))
                 choices.push_back(d.key);
-        return choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g_random)];
+        if (choices.empty())
+            return false;
+        out = choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g_random)];
+        return true;
     }
 
-    // The methods the mode allows: all of them (Assassin), the quiet ones (Purist), those of the
-    // families ticked (Freestyle).
+    // The mode's methods, narrowed to the families ticked in the settings (they count in every
+    // mode); none left: all the mode's methods (Assassin, Purist) or none (Freestyle: any method).
     std::vector<Method> AllowedMethods(const std::string& mode)
     {
+        const std::vector<Method> own = ModeMethods(mode);
         std::vector<Method> methods;
-        for (int i = 0; i < int(Method::Count); ++i)
-        {
-            const Method x = Method(i);
-            if (mode == "purist" && !Quiet(x))
-                continue;
-            if (mode == "freestyle" && !g_settings.families[FamilyOf(x)])
-                continue;
-            methods.push_back(x);
-        }
+        for (Method x : own)
+            if (g_settings.families[FamilyOf(x)])
+                methods.push_back(x);
+        if (methods.empty() && mode != "freestyle")
+            return own;
         return methods;
     }
 
@@ -711,6 +767,8 @@ namespace
 
         const std::vector<Method> methods = AllowedMethods(s.mode);
         const bool setMethod = !methods.empty() && (!freestyle || s.setMethod);
+        // Assassin and Purist: always in 47's own suit, as in Roulette 47; Freestyle: clothes drawn
+        // among the mission's if the settings ask for them, his suit too if they allow it.
         const bool setDisguise = !freestyle || s.setDisguise;
 
         // Never two of the same name; only the mission's own targets if asked.
@@ -736,24 +794,27 @@ namespace
             if (setMethod)
                 rule.method = methods[std::uniform_int_distribution<size_t>(0, methods.size() - 1)(g_random)];
             rule.anyDisguise = !setDisguise;
-            if (setDisguise)
-                rule.disguise = DrawDisguise(m, p);
+            if (setDisguise && freestyle)
+                rule.anyDisguise = !DrawDisguise(m, p, s.allowSuit != 0, rule.disguise);
             c.targets.push_back(rule);
         }
         if (c.targets.empty())
             return false;
 
         // Complications: Silent Assassin covers all the others, so it comes alone. Purist: it,
-        // always; Assassin: one at most.
+        // always (the rule of the mode, not a draw). Assassin: a hitman's own, never the rating;
+        // between one and the setting (0: none), as in Roulette 47.
         if (purist)
             c.complications.push_back({Complication::SilentAssassin});
         else
         {
             std::vector<int> pool;
             for (int i = 0; i < int(Complication::Count); ++i)
-                pool.push_back(i);
+                if (!(s.mode == "assassin" && i == int(Complication::SilentAssassin)))
+                    pool.push_back(i);
             std::shuffle(pool.begin(), pool.end(), g_random);
-            const int wanted = std::clamp(s.mode == "assassin" ? std::min(s.complications, 1) : s.complications, 0, 3);
+            const int most = std::clamp(s.complications, 0, 3);
+            const int wanted = most == 0 ? 0 : std::uniform_int_distribution<int>(1, most)(g_random);
             for (int i : pool)
             {
                 if (int(c.complications.size()) >= wanted)
@@ -876,12 +937,243 @@ namespace
             Relabel(g_contract, g_live);
     }
 
+    // ------------------------------------------------------------------ photos
+    //
+    // The sheet shows each person's face and each suit, photographed in the game by Requiem
+    // (RequiemApi::ActorPhoto, version 4): ui\photos\<mission>\people\<person>.jpg,
+    // ui\photos\<mission>\suits\<suit key>.jpg, and ui\photos\47.jpg for 47's own suit. The menu's
+    // button takes those of the mission being played that are missing; the ones published with
+    // the mod come with its ui folder, so nobody else has to take them.
+
+    // Taken larger than the sheet shows them: tools/cutout.py frames them again (head at the
+    // top, the person filling the frame) without blowing them up.
+    constexpr int FACE_WIDTH = 480, FACE_HEIGHT = 600; // the portrait of a target's card
+    constexpr int BODY_WIDTH = 384, BODY_HEIGHT = 576; // a suit, from head to foot
+    constexpr int WEAPON_WIDTH = 320, WEAPON_HEIGHT = 240; // a method's weapon
+    const char* const OWN_SUIT_PHOTO = "47.jpg";
+
+    // A level's name as a file's: "Hostage!Guard01" gives "Hostage.Guard01".
+    std::string PhotoPart(const std::string& s)
+    {
+        std::string out;
+        for (const char ch : s)
+            out += ch == '!' ? '.'
+                   : std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '.' || ch == '-' ? ch
+                                                                                                          : '_';
+        return out;
+    }
+
+    std::string PersonPhoto(const std::string& mission, const std::string& path)
+    {
+        return mission + "/people/" + PhotoPart(path) + ".jpg";
+    }
+
+    std::string SuitPhoto(const std::string& mission, const std::string& key)
+    {
+        return mission + "/suits/" + PhotoPart(key) + ".jpg";
+    }
+
+    // A method's weapon, whatever the mission: ui\photos\weapons\<method key>.jpg.
+    std::string WeaponPhoto(Method m)
+    {
+        return std::string("weapons/") + MethodKey(m) + ".jpg";
+    }
+
+    std::wstring PhotoFile(const std::string& photo)
+    {
+        std::wstring file = g_folder + L"\\ui\\photos\\" + Widen(photo);
+        std::replace(file.begin(), file.end(), L'/', L'\\');
+        return file;
+    }
+
+    // The same photo cut out (tools/collect_photos.py): "x.jpg" gives "x.webp", its background
+    // transparent. The photos shipped with the mod are those.
+    std::string CutOut(const std::string& photo)
+    {
+        const size_t dot = photo.rfind('.');
+        return dot == std::string::npos ? photo : photo.substr(0, dot) + ".webp";
+    }
+
+    bool HasPhoto(const std::string& photo)
+    {
+        return GetFileAttributesW(PhotoFile(photo).c_str()) != INVALID_FILE_ATTRIBUTES ||
+               GetFileAttributesW(PhotoFile(CutOut(photo)).c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    // Where the sheet loads it from, "" if it was never taken; with its time, so that a photo
+    // taken again shows at once.
+    // The cut-out photo, unless one taken since (Take them all again) is newer.
+    std::string PhotoUrl(const std::string& photo)
+    {
+        if (photo.empty())
+            return {};
+        WIN32_FILE_ATTRIBUTE_DATA taken, cut;
+        const bool hasTaken = GetFileAttributesExW(PhotoFile(photo).c_str(), GetFileExInfoStandard, &taken) != 0;
+        const bool hasCut = GetFileAttributesExW(PhotoFile(CutOut(photo)).c_str(), GetFileExInfoStandard, &cut) != 0;
+        if (!hasTaken && !hasCut)
+            return {};
+        const bool useCut = hasCut && (!hasTaken || CompareFileTime(&cut.ftLastWriteTime, &taken.ftLastWriteTime) >= 0);
+        const WIN32_FILE_ATTRIBUTE_DATA& a = useCut ? cut : taken;
+        return "https://roulette.mod/photos/" + (useCut ? CutOut(photo) : photo) + "?v=" +
+               std::to_string(a.ftLastWriteTime.dwLowDateTime);
+    }
+
+    struct Shot
+    {
+        int ticket;
+        std::string photo;
+    };
+    std::vector<Shot> g_shots; // the photos asked for and not taken yet
+    int g_shotsAsked = 0, g_shotsTaken = 0, g_shotsFailed = 0;
+
+    bool CanPhotograph()
+    {
+        return g_api->version >= 4 && g_api->ActorPhoto && g_api->PhotoState && g_api->WeaponPhoto;
+    }
+
+    std::string PhotoPath(const std::string& photo)
+    {
+        std::string file = std::string(g_api->ModFolder()) + "\\ui\\photos\\" + photo;
+        std::replace(file.begin(), file.end(), '/', '\\');
+        return file;
+    }
+
+    void Photograph(void* handle, int framing, const std::string& photo)
+    {
+        const bool face = framing == REQUIEM_PHOTO_FACE;
+        const int ticket = g_api->ActorPhoto(handle, framing, face ? FACE_WIDTH : BODY_WIDTH,
+                                             face ? FACE_HEIGHT : BODY_HEIGHT, PhotoPath(photo).c_str());
+        ++g_shotsAsked;
+        if (ticket > 0)
+            g_shots.push_back({ticket, photo});
+        else
+            ++g_shotsFailed;
+    }
+
+    // The same photo from other sides, for tools/collect_photos.py to keep the one where nothing
+    // stands in front of the person: ui\photos\_takes\<photo>~<n>.jpg.
+    constexpr float TAKE_ANGLES[] = {0.45f, -0.45f, 0.9f, -0.9f}; // radians around the person
+
+    std::string TakePhoto(const std::string& photo, int n)
+    {
+        const size_t dot = photo.rfind('.');
+        return "_takes/" + photo.substr(0, dot) + "~" + std::to_string(n) + ".jpg";
+    }
+
+    void PhotographTakes(void* handle, int framing, const std::string& photo)
+    {
+        if (!g_api->ActorPhotoFrom)
+            return;
+        const bool face = framing == REQUIEM_PHOTO_FACE;
+        for (int n = 0; n < int(std::size(TAKE_ANGLES)); ++n)
+        {
+            const std::string take = TakePhoto(photo, n + 1);
+            const int ticket = g_api->ActorPhotoFrom(handle, framing, TAKE_ANGLES[n], face ? FACE_WIDTH : BODY_WIDTH,
+                                                     face ? FACE_HEIGHT : BODY_HEIGHT, PhotoPath(take).c_str());
+            if (ticket > 0)
+                ++g_shotsAsked, g_shots.push_back({ticket, take});
+        }
+    }
+
+    // A weapon of the method found in the level; none is no failure (most levels lack most).
+    void PhotographWeapon(Method m, int weapon)
+    {
+        const std::string photo = WeaponPhoto(m);
+        const int ticket = g_api->WeaponPhoto(weapon, WEAPON_WIDTH, WEAPON_HEIGHT, PhotoPath(photo).c_str());
+        if (ticket <= 0)
+            return;
+        ++g_shotsAsked;
+        g_shots.push_back({ticket, photo});
+    }
+
+    // The mission's people standing (a body or a sleeper is no portrait), each suit they wear,
+    // and 47's suit if he wears it: those without a photo, or all of them again. "takes": each
+    // also from four other sides (PhotographTakes), for the photos published with the mod.
+    void TakePhotos(bool again, bool takes = false)
+    {
+        if (!CanPhotograph() || g_mission.empty() || !g_shots.empty())
+            return;
+        g_shotsAsked = g_shotsTaken = g_shotsFailed = 0;
+        std::set<std::string> asked;
+        RequiemSuit worn;
+        if (!g_api->HitmanSuit(&worn) && (again || !HasPhoto(OWN_SUIT_PHOTO)))
+        {
+            Photograph(nullptr, REQUIEM_PHOTO_BODY, OWN_SUIT_PHOTO);
+            if (takes)
+                PhotographTakes(nullptr, REQUIEM_PHOTO_BODY, OWN_SUIT_PHOTO);
+        }
+        const int count = ActorCount();
+        for (int i = 0; i < count; ++i)
+        {
+            const RequiemActor& a = g_actors[i];
+            if (a.kind == REQUIEM_ANIMAL || !a.path[0] || a.state != REQUIEM_AWAKE)
+                continue;
+            const std::string face = PersonPhoto(g_mission, a.path);
+            if ((again || !HasPhoto(face)) && asked.insert(face).second)
+            {
+                Photograph(a.handle, REQUIEM_PHOTO_FACE, face);
+                if (takes)
+                    PhotographTakes(a.handle, REQUIEM_PHOTO_FACE, face);
+            }
+            RequiemSuit suit;
+            if (!g_api->ActorSuit(a.handle, &suit) || !suit.key[0])
+                continue;
+            const std::string body = SuitPhoto(g_mission, suit.key);
+            if ((again || !HasPhoto(body)) && asked.insert(body).second)
+            {
+                Photograph(a.handle, REQUIEM_PHOTO_BODY, body);
+                if (takes)
+                    PhotographTakes(a.handle, REQUIEM_PHOTO_BODY, body);
+            }
+        }
+        // The methods' weapons: those of 47's inventory are never in sight, the others when the
+        // level has one.
+        for (int weapon = REQUIEM_WEAPON_FIBER_WIRE; weapon <= REQUIEM_WEAPON_EXPLOSIVE; ++weapon)
+        {
+            const int method = MethodOfWeapon(weapon);
+            if (method >= 0 && (again || !HasPhoto(WeaponPhoto(Method(method)))))
+                PhotographWeapon(Method(method), weapon);
+        }
+        g_api->Log("photos of %s: %d asked for", g_mission.c_str(), g_shotsAsked);
+    }
+
+    // Each frame: the photos taken, then the sheet told once the last one is.
+    void FollowPhotos()
+    {
+        if (g_shots.empty())
+            return;
+        for (auto it = g_shots.begin(); it != g_shots.end();)
+        {
+            const int state = g_api->PhotoState(it->ticket);
+            if (state == 0)
+            {
+                ++it;
+                continue;
+            }
+            if (state > 0)
+                ++g_shotsTaken;
+            else
+            {
+                ++g_shotsFailed;
+                g_api->Log("photo not taken: %s", it->photo.c_str());
+            }
+            it = g_shots.erase(it);
+        }
+        if (g_shots.empty())
+        {
+            g_api->Log("photos: %d taken, %d failed", g_shotsTaken, g_shotsFailed);
+            g_window.Push();
+        }
+    }
+
     // ------------------------------------------------------------------ events
 
     void OnMissionStart()
     {
         g_mission = CurrentMission();
         g_missionStart = GetTickCount();
+        if (!g_mission.empty())
+            g_api->Log("mission %s started", g_mission.c_str());
         g_live = MissionData{};
         g_liveSaved.clear();
         g_lastRecord = 0;
@@ -911,6 +1203,10 @@ namespace
 
     void OnFrame(float)
     {
+        FollowPhotos();
+        // The mission's scene may not be known yet when the game announces the mission.
+        if (g_mission.empty() && g_api->InMission() && !CurrentMission().empty())
+            OnMissionStart();
         if (g_mission.empty())
             return;
         const DWORD now = GetTickCount();
@@ -920,6 +1216,15 @@ namespace
         {
             g_lastRecord = now;
             Record();
+        }
+        // The automated test of the photos (settings.ini, test=8 photos): those missing, 8 s in
+        // ("again": all of them; "takes": each also from four other sides, for collect_photos.py).
+        if (!g_tested && g_settings.test.find("photos") != std::string::npos &&
+            now - g_missionStart >= DWORD(std::atof(g_settings.test.c_str()) * 1000.f))
+        {
+            g_tested = true;
+            TakePhotos(g_settings.test.find("again") != std::string::npos,
+                       g_settings.test.find("takes") != std::string::npos);
         }
         if (!g_contract.active)
         {
@@ -1034,11 +1339,10 @@ namespace
         if (g_api->MenuButton("Open the roulette", 1))
             g_window.Open(true);
         g_api->MenuNote("Contracts are drawn, accepted or refused on the roulette's sheet, also opened by the "
-                        "\"Roulette\" button of the game's main menu. The sheet shows over the game only when it "
-                        "runs in a window.");
+                        "\"Roulette\" button of the game's main menu.");
         if (g_contract.valid)
         {
-            g_api->MenuRow("Contract", (g_contract.title + (g_contract.accepted ? "" : " (proposed)")).c_str());
+            g_api->MenuRow("Contract", (TitleOf(g_contract.mission, g_contract.title) + (g_contract.accepted ? "" : " (proposed)")).c_str());
             if (g_contract.active)
                 g_api->MenuPill(g_contract.complete ? "DONE" : "LIVE", g_contract.complete ? GOOD : WARNING);
         }
@@ -1046,6 +1350,23 @@ namespace
             SaveSettings();
         g_api->MenuNote("Top right while its mission is played: each target, how and in what he must die, ticked "
                         "off as it happens. Instinct shows the contract's targets in red, not the mission's.");
+
+        if (!CanPhotograph() || g_mission.empty())
+            return;
+        g_api->MenuSection("Photos");
+        if (!g_shots.empty())
+            g_api->MenuRow("Taking", (std::to_string(g_shotsTaken + g_shotsFailed) + " / " + std::to_string(g_shotsAsked)).c_str());
+        else
+        {
+            if (g_api->MenuButton("Photograph the mission", 1))
+                TakePhotos(false);
+            if (g_api->MenuButton("Take them all again", 0))
+                TakePhotos(true);
+            if (g_shotsAsked)
+                g_api->MenuRow("Last time", (std::to_string(g_shotsTaken) + " taken, " + std::to_string(g_shotsFailed) + " failed").c_str());
+        }
+        g_api->MenuNote("The faces of the people standing in the mission and the suits they wear, for the sheet. "
+                        "The game stands still for a few seconds while they are taken.");
     }
 
     // ------------------------------------------------------------------ the HUD
@@ -1384,12 +1705,13 @@ namespace
     {
         const int family = FamilyOf(m);
         return "{\"key\":" + Json(MethodKey(m)) + ",\"label\":" + Json(Sentence(MethodText(m))) +
-               ",\"family\":" + Json(SheetText(family)) + ",\"familyKey\":" + Json(FAMILY_KEYS[family]) + "}";
+               ",\"family\":" + Json(SheetText(family)) + ",\"familyKey\":" + Json(FAMILY_KEYS[family]) +
+               ",\"photo\":" + Json(PhotoUrl(WeaponPhoto(m))) + "}";
     }
 
     std::string OwnSuitJson()
     {
-        return "{\"name\":" + Json(Sentence(Word(1))) + ",\"suit\":true}";
+        return "{\"name\":" + Json(Sentence(Word(1))) + ",\"suit\":true,\"photo\":" + Json(PhotoUrl(OWN_SUIT_PHOTO)) + "}";
     }
 
     std::string DisguiseName(const DisguiseData& d)
@@ -1574,7 +1896,7 @@ namespace
                 current = m.title;
         j += ",\"current\":" + (g_mission.empty() ? std::string("null") : "{\"title\":" + Json(current.empty() ? g_mission : current) + "}");
 
-        j += ",\"mission\":" + (c.valid ? "{\"id\":" + Json(c.mission) + ",\"title\":" + Json(c.title) + ",\"number\":" +
+        j += ",\"mission\":" + (c.valid ? "{\"id\":" + Json(c.mission) + ",\"title\":" + Json(TitleOf(c.mission, c.title)) + ",\"number\":" +
                                               std::to_string(MissionNumber(c.mission)) + "}"
                                         : std::string("null"));
         j += ",\"contractMode\":" + (c.valid ? Json(c.mode) : std::string("null"));
@@ -1605,8 +1927,9 @@ namespace
             if (!t.anyDisguise)
                 disguise = t.disguise.empty() ? OwnSuitJson()
                                               : "{\"name\":" + Json(!t.disguiseTitle.empty() ? t.disguiseTitle : t.disguiseLabel) +
-                                                    ",\"suit\":false}";
+                                                    ",\"suit\":false,\"photo\":" + Json(PhotoUrl(SuitPhoto(c.mission, t.disguise))) + "}";
             j += std::string(i ? "," : "") + "{\"name\":" + Json(t.name) + ",\"fromGame\":" + Bool(fromGame) +
+                 ",\"photo\":" + Json(PhotoUrl(PersonPhoto(c.mission, t.path))) +
                  ",\"status\":" + Json(status) + ",\"detail\":" + Json(detail) +
                  ",\"method\":" + (t.anyMethod ? std::string("null") : MethodJson(t.method)) + ",\"disguise\":" + disguise + "}";
         }
@@ -1628,10 +1951,15 @@ namespace
         const std::vector<Method> methods = AllowedMethods(c.valid ? c.mode : s.mode);
         for (size_t i = 0; i < methods.size(); ++i)
             j += std::string(i ? "," : "") + MethodJson(methods[i]);
-        j += "],\"disguises\":[" + OwnSuitJson();
-        for (const DisguiseData& d : known.disguises)
-            j += ",{\"name\":" + Json(DisguiseName(d)) + ",\"suit\":false}";
-        j += "]}";
+        // The other modes: always 47's suit, and nothing else rolls.
+        const bool freeClothes = (c.valid ? c.mode : s.mode) == "freestyle";
+        std::string suits = !freeClothes || s.allowSuit ? OwnSuitJson() : "";
+        if (freeClothes)
+            for (const DisguiseData& d : known.disguises)
+                suits += std::string(suits.empty() ? "" : ",") + "{\"name\":" + Json(DisguiseName(d)) +
+                         ",\"suit\":false,\"photo\":" +
+                         Json(PhotoUrl(SuitPhoto(c.valid ? c.mission : g_mission, d.key))) + "}";
+        j += "],\"disguises\":[" + suits + "]}";
 
         // What to bring at the briefing.
         j += ",\"preparation\":[";
@@ -1672,7 +2000,7 @@ namespace
              Json(s.language) + ",\"targetsMin\":" + std::to_string(s.targetsMin) + ",\"targetsMax\":" +
              std::to_string(s.targetsMax) + ",\"complications\":" + std::to_string(s.complications) +
              ",\"families\":[" + families + "],\"setMethod\":" + Bool(s.setMethod != 0) + ",\"setDisguise\":" +
-             Bool(s.setDisguise != 0) + ",\"gameTargets\":" + Bool(s.gameTargets != 0) + ",\"hud\":" + Bool(s.hud != 0) + "}";
+             Bool(s.setDisguise != 0) + ",\"allowSuit\":" + Bool(s.allowSuit != 0) + ",\"gameTargets\":" + Bool(s.gameTargets != 0) + ",\"hud\":" + Bool(s.hud != 0) + "}";
         j += ",\"families\":[";
         for (int i = 0; i < FAMILY_COUNT; ++i)
             j += std::string(i ? "," : "") + Json(SheetText(i));
@@ -1760,6 +2088,8 @@ namespace
             s.setMethod = on;
         else if (key == "setDisguise")
             s.setDisguise = on;
+        else if (key == "allowSuit")
+            s.allowSuit = on;
         else if (key == "gameTargets")
             s.gameTargets = on;
         else if (key == "hud")
@@ -1826,6 +2156,7 @@ namespace
         if (button != g_button)
             return;
         g_gameLanguage = g_api->Language();
+        TitlesFromGame();
         g_window.Open(true);
     }
 }
@@ -1859,7 +2190,7 @@ REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, R
     LoadContract();
 
     // Every event under the lock the sheet's thread shares, and the sheet told when the contract moved.
-    events->OnMissionStart = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); OnMissionStart(); PushIfChanged(); };
+    events->OnMissionStart = [] { std::lock_guard lock(g_lock); g_gameLanguage = g_api->Language(); TitlesFromGame(); OnMissionStart(); PushIfChanged(); };
     events->OnMissionEnd = [] { std::lock_guard lock(g_lock); OnMissionEnd(); PushIfChanged(); };
     events->OnFrame = [](float seconds) { std::lock_guard lock(g_lock); OnFrame(seconds); PushIfChanged(); };
     events->OnActorDied = [](const RequiemActor* actor) { std::lock_guard lock(g_lock); OnActorDied(actor); PushIfChanged(); };

@@ -64,6 +64,7 @@ namespace
         HCURSOR cursor = LoadCursorW(nullptr, IDC_ARROW);
         RECT lastRect{};
         bool visible = false;
+        bool away = false;   // open, but the game is minimised or another program is in front
     };
 
     State* g_state = nullptr;
@@ -105,7 +106,12 @@ namespace
         RECT r{};
         GetClientRect(game, &r);
         MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&r), 2);
-        if (!EqualRect(&r, &e.lastRect) || !e.visible)
+        // A game in fullscreen puts its window "always on top" when it comes back in front, and
+        // then covers the sheet: the sheet goes back above it.
+        bool covered = false;
+        for (HWND above = GetWindow(e.hwnd, GW_HWNDPREV); above && !covered; above = GetWindow(above, GW_HWNDPREV))
+            covered = above == game;
+        if (!EqualRect(&r, &e.lastRect) || !e.visible || covered)
         {
             e.lastRect = r;
             SetWindowPos(e.hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
@@ -181,12 +187,63 @@ namespace
         g_mouseRemoved.clear();
     }
 
+    // The sheet takes the mouse and the keyboard (open, game in front), or gives them back.
+    void TakeInput(State& e)
+    {
+        const HWND game = Game(e);
+        HookGame(game);
+        g_keepGameActive = g_hookedGame != nullptr;
+        if (g_keepGameActive)
+            RemoveMouse();
+        ClipCursor(nullptr); // the game keeps the cursor inside its window
+        SetForegroundWindow(e.hwnd);
+        SetFocus(e.hwnd);
+        if (e.controller)
+            e.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+
+    // Another program in front, or the game minimised, with the sheet open: the sheet stays open
+    // but hides, and the game is told it lost the focus (it pauses, as it always does). When the
+    // game comes back in front, the sheet shows again over it.
+    void Away(State& e, bool away)
+    {
+        if (e.away == away)
+            return;
+        e.away = away;
+        const HWND game = Game(e);
+        {
+            // which window took the front: what sends the sheet away is otherwise invisible
+            const HWND front = GetForegroundWindow();
+            wchar_t type[64] = {};
+            GetClassNameW(front, type, 64);
+            DWORD process = 0;
+            GetWindowThreadProcessId(front, &process);
+            RouletteLog("the sheet %s (front: %ls of process %lu%s, game %s)", away ? "steps aside" : "comes back", type,
+                        process, process == GetCurrentProcessId() ? ", the game's" : "",
+                        game && IsIconic(game) ? "minimised" : "shown");
+        }
+        if (away)
+        {
+            g_keepGameActive = false;
+            GiveMouseBack();
+            if (game && g_hookedGame == game)
+                PostMessageW(game, WM_ACTIVATEAPP, FALSE, 0);
+            Place(e);
+        }
+        else
+        {
+            Place(e);
+            TakeInput(e);
+        }
+    }
+
     // Opens the sheet (takes the mouse and the keyboard) or closes it (hidden).
     void Toggle(State& e, bool open, bool lostFocus = false)
     {
         if (*e.open == open)
             return;
         *e.open = open;
+        e.away = false;
         LONG_PTR ex = GetWindowLongPtrW(e.hwnd, GWL_EXSTYLE);
         ex = open ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
         SetWindowLongPtrW(e.hwnd, GWL_EXSTYLE, ex);
@@ -195,17 +252,7 @@ namespace
 
         const HWND game = Game(e);
         if (open)
-        {
-            HookGame(game);
-            g_keepGameActive = g_hookedGame != nullptr;
-            if (g_keepGameActive)
-                RemoveMouse();
-            ClipCursor(nullptr); // the game keeps the cursor inside its window
-            SetForegroundWindow(e.hwnd);
-            SetFocus(e.hwnd);
-            if (e.controller)
-                e.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-        }
+            TakeInput(e);
         else
         {
             if (game && !lostFocus && GetForegroundWindow() == e.hwnd)
@@ -287,11 +334,24 @@ namespace
             return 0;
         case WM_TIMER:
         {
-            // The game no longer in front with the sheet open (Alt+Tab): it closes.
+            // The game no longer in front with the sheet open (Alt+Tab, minimised): the sheet waits,
+            // hidden, and comes back with the game.
+            const HWND front = GetForegroundWindow();
+            const HWND game = Game(*e);
             DWORD process = 0;
-            GetWindowThreadProcessId(GetForegroundWindow(), &process);
-            if (*e->open && process != GetCurrentProcessId())
-                Toggle(*e, false, true);
+            GetWindowThreadProcessId(front, &process);
+            if (*e->open)
+            {
+                if (!e->away && (process != GetCurrentProcessId() || (game && IsIconic(game))))
+                    Away(*e, true);
+                else if (e->away && game && !IsIconic(game) && (front == game || front == e->hwnd))
+                    Away(*e, false);
+                // The game took the front back while the sheet is open over it (it comes back from
+                // the taskbar, or is activated a second time once restored): with the front, it also
+                // takes the mouse back (DirectInput), and the sheet's clicks went to the game.
+                else if (!e->away && game && front == game && !IsIconic(game))
+                    TakeInput(*e);
+            }
             Place(*e);
             return 0;
         }

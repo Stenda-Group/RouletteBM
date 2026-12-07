@@ -3,3 +3,5 @@ build/
 __pycache__/
 dist/
 sdk/webview2/
+tools/models/
+photos_review.html

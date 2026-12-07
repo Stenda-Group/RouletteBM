@@ -177,7 +177,7 @@ const roulette = (() => {
 
   // The modes: what the draw will ask for, one line per subject.
   const MODES = [
-    { key: 'assassin', byDefault: true, lines: [['i-costume', 1], ['i-Corps', 2], ['i-Accidents', 3], ['i-oeil', 4]] },
+    { key: 'assassin', byDefault: true, lines: [['i-costume', 1], ['i-Armes', 2], ['i-oeil', 3], ['i-reglages', 4]] },
     { key: 'purist', lines: [['i-costume', 1], ['i-Poisons', 2], ['i-sa', 3], ['i-ko', 4]] },
     { key: 'freestyle', lines: [['i-de', 1], ['i-Armes', 2], ['i-reglages', 3]] },
   ];
@@ -249,14 +249,20 @@ const roulette = (() => {
   function fillMethod(n, method) {
     const visual = n.querySelector('.tile__visual');
     const iconId = !method ? 'i-choix' : METHOD_ICONS[method.key] || FAMILY_ICONS[method.familyKey] || 'i-choix';
-    visual.replaceChildren(icon(iconId));
+    const photo = method && method.photo;
+    n.classList.toggle('tile--image', !!photo);
+    visual.style.backgroundImage = photo ? `url("${photo}")` : '';
+    visual.replaceChildren(...(photo ? [] : [icon(iconId)]));
     n.querySelector('.tile__value').textContent = method ? method.label : t('any_way');
     n.querySelector('.tile__family').textContent = method ? method.family : '';
   }
 
   function fillDisguise(n, disguise) {
     const visual = n.querySelector('.tile__visual');
-    visual.replaceChildren(icon(!disguise ? 'i-choix' : disguise.suit ? 'i-costume' : 'i-silhouette'));
+    const photo = disguise && disguise.photo;
+    n.classList.toggle('tile--suit', !!photo); // from head to foot, whole, above its name
+    visual.style.backgroundImage = photo ? `url("${photo}")` : '';
+    visual.replaceChildren(...(photo ? [] : [icon(!disguise ? 'i-choix' : disguise.suit ? 'i-costume' : 'i-silhouette')]));
     n.querySelector('.tile__value').textContent = disguise ? disguise.name : t('any_way');
     n.querySelector('.tile__family').textContent = disguise && disguise.suit ? t('own_suit_note') : '';
   }
@@ -325,9 +331,12 @@ const roulette = (() => {
   function targetCard(c) {
     const card = el('article', 'target');
     const portrait = el('div', 'portrait');
-    const fallback = el('div', 'portrait__no-image');
-    fallback.append(icon('i-silhouette'));
-    portrait.append(fallback);
+    if (c.photo) portrait.style.backgroundImage = `url("${c.photo}")`;
+    else {
+      const fallback = el('div', 'portrait__no-image');
+      fallback.append(icon('i-silhouette'));
+      portrait.append(fallback);
+    }
 
     const name = el('div', 'portrait__name');
     name.append(el('span', 'kicker', c.fromGame ? t('target_game') : t('target')), el('span', 'portrait__label', c.name || t('target')));

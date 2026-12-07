@@ -6,7 +6,6 @@
   if (window.ROULETTE_IN_GAME) return;
 
   const MISSIONS = [
-    { id: 'M00', title: 'Death of a Showman', number: 0 },
     { id: 'M01', title: 'A Vintage Year', number: 1 },
     { id: 'M02', title: 'You Better Watch Out...', number: 2 },
     { id: 'M03', title: 'Curtains Down', number: 3 },
@@ -18,24 +17,25 @@
     { id: 'M10', title: 'A House of Cards', number: 10 },
     { id: 'M11', title: 'A Dance with the Devil', number: 11 },
     { id: 'M12', title: 'Amendment XXV', number: 12 },
-    { id: 'M13', title: 'Requiem', number: 13 },
   ].map((m) => ({ ...m, active: true }));
 
-  // A Vintage Year, as recorded.
+  // A Vintage Year, as recorded, with the photos taken in the game (ui/photos).
+  const FACE = (path) => 'photos/M01/people/Characters.' + path + '.webp';
   const PEOPLE = [
-    { name: 'Don Fernando', fromGame: true },
-    { name: 'Manuel Delgado', fromGame: true },
-    { name: 'Raúl Sanhueza' },
-    { name: 'Cristián Figueroa' },
-    { name: 'Andrea Orellana' },
-    { name: 'Sofía Escobar' },
+    { name: 'Don Fernando', fromGame: true, photo: FACE('Special_characters.DonChilean') },
+    { name: 'Manuel Delgado', fromGame: true, photo: FACE('Special_characters.DonChileanSon') },
+    { name: 'Raúl Sanhueza', photo: FACE('Special_characters.MovieStarAgent') },
+    { name: 'Cristián Figueroa', photo: FACE('Special_characters.MovieStar') },
+    { name: 'Andrea Orellana', photo: FACE('Civilians.PhotoGroup.WomanModel.Woman') },
+    { name: 'Sofía Escobar', photo: FACE('Civilians.PhotoGroup.WomanCamera.Woman') },
   ];
   const DISGUISES = [
-    { name: 'Drug lab worker', suit: false },
-    { name: 'TV crew male', suit: false },
-    { name: 'Chilean guard', suit: false },
-    { name: 'Soldier chilean militia', suit: false },
+    { name: 'Drug lab worker', suit: false, photo: 'photos/M01/suits/DrugLabWorker.webp' },
+    { name: 'TV crew male', suit: false, photo: 'photos/M01/suits/TVCrewMale.webp' },
+    { name: 'Chilean guard', suit: false, photo: 'photos/M01/suits/ChileanGuard.webp' },
+    { name: 'Soldier chilean militia', suit: false, photo: 'photos/M01/suits/SoldierChileanMilitia.webp' },
   ];
+  const OWN_SUIT = { name: '47’s suit', suit: true, photo: 'photos/47.webp' };
   const FAMILIES = ['Accidents', 'Poisons', 'Firearms', 'Explosives', 'Melee'];
   const FAMILY_KEYS = ['accidents', 'poisons', 'firearms', 'explosives', 'melee'];
   const METHODS = [
@@ -69,7 +69,7 @@
     draw: 0,
     targets: [],
     complications: [],
-    catalogue: { methods: METHODS, disguises: DISGUISES },
+    catalogue: { methods: METHODS, disguises: [OWN_SUIT] },
     preparation: [],
     difficulty: null,
     rerollable: true,
@@ -77,8 +77,9 @@
     broken: false,
     reason: '',
     settings: {
-      mode: 'assassin', sounds: false, language: 'game', targetsMin: 1, targetsMax: 3, complications: 1,
-      families: [true, true, true, true, true], setMethod: true, setDisguise: true, gameTargets: false, hud: true,
+      mode: new URLSearchParams(location.search).get('mode') || 'assassin', sounds: false, language: 'game', targetsMin: 1, targetsMax: 3, complications: 1,
+      families: [true, true, true, true, true], setMethod: true, setDisguise: true, allowSuit: true, gameTargets: false,
+      hud: true,
     },
     families: FAMILIES,
     familyKeys: FAMILY_KEYS,
@@ -87,11 +88,15 @@
   function draw() {
     const s = state.settings;
     const n = s.targetsMin + Math.floor(Math.random() * (s.targetsMax - s.targetsMin + 1));
-    state.mission = MISSIONS[1];
+    state.mission = MISSIONS[0];
     state.contractMode = s.mode;
+    // As the mod: 47's suit, except in Freestyle (the mission's clothes, his suit if allowed).
+    const free = s.mode === 'freestyle';
+    const clothes = free ? [...(s.allowSuit ? [OWN_SUIT] : []), ...DISGUISES] : [OWN_SUIT];
+    state.catalogue = { methods: METHODS, disguises: clothes };
     state.targets = shuffled(PEOPLE).slice(0, n).map((p) => {
       const method = pick(METHODS);
-      return { name: p.name, fromGame: !!p.fromGame, status: 'pending', detail: '', method, disguise: pick(DISGUISES) };
+      return { name: p.name, fromGame: !!p.fromGame, photo: p.photo, status: 'pending', detail: '', method, disguise: free && !s.setDisguise ? null : pick(clothes) };
     });
     state.complications = shuffled(COMPLICATIONS).slice(0, s.complications).map((c) => ({ ...c, status: 'live' }));
     state.preparation = state.targets.filter((c) => c.method.key === 'poison' || c.method.key === 'silverballer')
@@ -102,6 +107,9 @@
     state.status = 'proposed';
     state.draw++;
   }
+
+  // ?draw: opens on a contract already drawn (to look at it without a click).
+  if (new URLSearchParams(location.search).has('draw')) draw();
 
   roulette.local = (m) => {
     const s = state.settings;

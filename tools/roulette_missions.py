@@ -16,12 +16,14 @@ OUT = pathlib.Path(__file__).resolve().parent.parent / "src" / "RouletteMissions
 # In the campaign's order. The scene folders do not follow it: each title was matched to its
 # folder by the targets recorded there (M02 holds the Christmas party, M03 the opera).
 MISSIONS = [
-    ("M00", "Death of a Showman"), ("M01", "A Vintage Year"), ("M03", "Curtains Down"),
+    ("M01", "A Vintage Year"), ("M03", "Curtains Down"),
     ("M04", "Flatline"), ("M05", "A New Life"), ("M06", "The Murder of Crows"),
     ("M02", "You Better Watch Out..."), ("M08", "Death on the Mississippi"),
     ("M09", "Till Death Do Us Part"), ("M10", "A House of Cards"),
-    ("M11", "A Dance with the Devil"), ("M12", "Amendment XXV"), ("M13", "Requiem"),
+    ("M11", "A Dance with the Devil"), ("M12", "Amendment XXV"),
 ]
+# No mission of the roulette: M00, Death of a Showman, is the tutorial, and M13, Requiem, the
+# ending (47 lies in his coffin).
 
 
 def c_string(text):

@@ -4,8 +4,8 @@
 // anything by itself.
 //
 // While the sheet is open the window covers the game's client area and takes the mouse and the
-// keyboard; closed, it is hidden. It hides too while another program is in front, and closes if
-// the player switches away (Alt+Tab).
+// keyboard; closed, it is hidden. While another program is in front or the game is minimised it
+// stays open but hidden, and shows again when the game comes back.
 #pragma once
 
 #include <windows.h>
