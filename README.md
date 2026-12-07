@@ -73,7 +73,7 @@ The sheet's **Settings** choose the number of targets, the most complications, t
 ## Install
 
 1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B).
-2. Download the [latest release](../../releases/latest) of RouletteBM and unzip it into the game's `Requiem\mods` folder: `RouletteBM.dll` there, the `ui` folder in `Requiem\mods\RouletteBM`.
+2. Download the [latest release](../../releases/latest) of RouletteBM and unzip it into the game folder (`...\steamapps\common\Hitman Blood Money`): you get `Requiem\mods\RouletteBM.dll` and the `Requiem\mods\RouletteBM` folder.
 3. Start the game: **Roulette** is in the main menu.
 
 The sheet needs the Microsoft Edge WebView2 Runtime, already part of Windows 10 and 11.
