@@ -588,12 +588,22 @@ namespace
         return MissionOfScene(scene);
     }
 
+    std::string LanguageCode();
+
     // The mission's title as the game writes it in its menus, in its language; the code's English
-    // title until the game's texts were read once (TitlesFromGame, on the game's thread).
+    // title until the game's texts were read once (TitlesFromGame, on the game's thread), and
+    // always on a sheet in English: they are the English game's own, and a sheet in English on a
+    // French game read "Un château de cartes" among English words. (Requiem's language, which
+    // the mod knows, is not the language the game's texts are installed in.)
     std::string TitleOf(const std::string& id, const std::string& fallback)
     {
         const auto it = g_titles.find(id);
-        return it != g_titles.end() ? it->second : fallback;
+        if (LanguageCode() != "en" && it != g_titles.end())
+            return it->second;
+        for (const Builtin& b : BUILTIN)
+            if (id == b.id)
+                return b.title;
+        return fallback;
     }
 
     // "/AllLevels/Interface/LevelNames/M08" of the game's texts: the names its menus give the
