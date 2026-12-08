@@ -13,8 +13,8 @@
 // button the mod adds to the game's main menu (RequiemApi::MainMenuButton) or from its tab of
 // Requiem's F9 menu: a mode, the draw rolling live, then accept, reroll or refuse. It is drawn
 // before the briefing, so that the weapons it asks for can be brought; it is kept (contract.txt)
-// until refused or drawn again, and shown at the top right of the screen while its mission is
-// played. A contract code gives the same contract to someone else.
+// until refused, drawn again or the game closed (a new session starts on the home), and shown
+// at the top right of the screen while its mission is played. A contract code gives the same contract to someone else.
 //
 // Threads: the game's (events) and the sheet's (its intents, its state) share everything below
 // under g_lock.
@@ -141,6 +141,7 @@ namespace
         bool suitSeen = false;       // startSuit read
         DWORD suitOff = 0;           // since when he wears something else (0: he does not)
         bool suitChanged = false;
+        bool spotted = false;        // a guard or a policeman, alerted, saw 47 (combat, cover blown)
         DWORD brokenAt = 0;          // when a rule broke for good (the mission fails a moment later)
         bool failSent = false;       // the mission was failed for it
         bool remembered = false;     // its end was written into the history
@@ -689,66 +690,16 @@ namespace
         Relabel(c, m);
     }
 
-    void LoadContract()
+    // A new session starts on the sheet's home (Julien): a contract is played once, from its
+    // start, in one go (no restart, no loading), so the one of the last session cannot go on.
+    // Its file, kept while the game runs, is let go of here.
+    void ForgetLastContract()
     {
-        std::string text;
-        if (!ReadText(g_folder + L"\\contract.txt", text))
+        const std::wstring path = g_folder + L"\\contract.txt";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
             return;
-        Contract c;
-        std::istringstream in(text);
-        std::string line;
-        while (std::getline(in, line))
-        {
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            const auto f = Split(line, '\t');
-            if (f.size() >= 2 && f[0] == "mission")
-                c.mission = f[1];
-            else if (f.size() >= 2 && f[0] == "mode")
-                c.mode = f[1];
-            else if (f.size() >= 2 && f[0] == "accepted")
-                c.accepted = f[1] == "1";
-            else if (f.size() >= 2 && f[0] == "complication")
-            {
-                const int what = std::atoi(f[1].c_str());
-                if (what >= 0 && what < int(Complication::Count))
-                    c.complications.push_back({Complication(what)});
-            }
-            else if (f.size() >= 3 && f[0] == "target")
-            {
-                const int method = std::atoi(f[2].c_str());
-                if (method < -1 || method >= int(Method::Count))
-                    continue;
-                TargetRule t;
-                t.path = f[1];
-                t.anyMethod = method < 0;
-                t.method = t.anyMethod ? Method::FiberWire : Method(method);
-                t.disguise = f.size() >= 4 ? f[3] : "";
-                t.anyDisguise = t.disguise == "*";
-                if (t.anyDisguise)
-                    t.disguise.clear();
-                c.targets.push_back(t);
-            }
-        }
-        if (c.mission.empty() || c.targets.empty())
-            return;
-        // Kept before the tutorial and the ending left the roulette: not a contract any more.
-        if (NotAMission(c.mission))
-        {
-            g_api->Log("contract for %s left aside: no longer a mission of the roulette", c.mission.c_str());
-            return;
-        }
-        if (c.mode.empty()) // a contract of the first versions, drawn from the F9 menu
-        {
-            c.mode = "assassin";
-            c.accepted = true;
-        }
-        c.valid = true;
-        Label(c);
-        g_contract = c;
-        g_api->Log("contract for %s kept from last time (%u targets, %u complications)", c.mission.c_str(),
-                   unsigned(c.targets.size()), unsigned(c.complications.size()));
-        Impose();
+        DeleteFileW(path.c_str());
+        g_api->Log("the contract of the last session left aside: the roulette starts on its home");
     }
 
     void Restart(Contract& c)
@@ -771,6 +722,7 @@ namespace
         c.suitSeen = false;
         c.suitOff = 0;
         c.suitChanged = false;
+        c.spotted = false;
         c.brokenAt = 0;
         c.failSent = false;
         c.remembered = false;
@@ -1501,6 +1453,23 @@ namespace
             g_api->Log("47 changed clothes (\"%s\" to \"%s\")", g_contract.startSuit.c_str(), wearing.c_str());
         }
 
+        // Spotted: the game's own count ("ghost failed") only moves for some things; being found
+        // out and fought is not one of them. A guard or a policeman awake, his tension at the top,
+        // who sees 47: that is 47 spotted, as the HUD's red meter says it.
+        if (!g_contract.spotted)
+            for (int i = 0; i < count; ++i)
+            {
+                const RequiemActor& a = g_actors[i];
+                if ((a.kind != REQUIEM_GUARD && a.kind != REQUIEM_POLICE) || a.state != REQUIEM_AWAKE)
+                    continue;
+                if (g_api->ActorTension(a.handle) >= 0.99f && g_api->ActorSeesHitman(a.handle))
+                {
+                    g_contract.spotted = true;
+                    g_api->Log("47 spotted by %s (alerted, seeing him)", a.label);
+                    break;
+                }
+            }
+
         RequiemRating r;
         if (g_api->Rating(&r))
             for (auto& c : g_contract.complications)
@@ -1509,7 +1478,9 @@ namespace
                 case Complication::SilentAssassin: c.broken = !r.silentAssassin; break;
                 case Complication::OnlyTargets: c.broken = g_contract.strayKills > 0; break;
                 case Complication::NoBodiesFound: c.broken = r.counts[REQUIEM_BODIES_FOUND] > 0; break;
-                case Complication::NeverSpotted: c.broken = r.counts[REQUIEM_SPOTTED] > 0; break;
+                case Complication::NeverSpotted:
+                    c.broken = g_contract.spotted || r.counts[REQUIEM_SPOTTED] > 0 || r.counts[REQUIEM_COVER_BLOWN] > 0;
+                    break;
                 case Complication::NoWitnesses: c.broken = r.counts[REQUIEM_WITNESSES] > 0; break;
                 case Complication::NoPacifications: c.broken = g_contract.knockouts > 0; break;
                 case Complication::NoDisguiseChange: c.broken = g_contract.suitChanged; break;
@@ -2097,6 +2068,10 @@ namespace
         g_api->SetUpgrades(SILVERBALLER, silverballer ? 1ull << REQUIEM_UPGRADE_SILENCER2 : REQUIEM_UPGRADES_PLAYER);
         const bool purist = on && c.mode == "purist";
         g_api->SetSaveLimit(purist ? 0 : REQUIEM_SAVES_GAME);
+        // A contract is played once, from its start: no restart, no loading, no saving from the
+        // pause menu (Requiem 7, from the mission it starts).
+        if (g_api->version >= 7 && g_api->SetPauseMenu)
+            g_api->SetPauseMenu(on ? REQUIEM_PAUSE_RESTART | REQUIEM_PAUSE_LOAD | REQUIEM_PAUSE_SAVE : 0);
         Objectives(true);
         std::string items;
         for (const int type : types)
@@ -2811,7 +2786,7 @@ REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, R
     Update::ApplyPending(g_folder); // before the sheet serves its page
     g_gameLanguage = api->Language();
     LoadSettings();
-    LoadContract();
+    ForgetLastContract();
     LoadHistory();
 
     g_loadedAt = GetTickCount();

@@ -4,9 +4,9 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/version-0.1.1-d7141e?style=for-the-badge&labelColor=111113)
+![Version](https://img.shields.io/badge/version-0.1.2-d7141e?style=for-the-badge&labelColor=111113)
 ![Game](https://img.shields.io/badge/Hitman-Blood%20Money-d7141e?style=for-the-badge&labelColor=111113)
-![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%205-f2f2f2?style=for-the-badge&labelColor=111113)
+![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%207-f2f2f2?style=for-the-badge&labelColor=111113)
 
 **Random contracts for Hitman: Blood Money, as in the later games.**<br>
 A mission, its targets, how each one dies and what 47 wears: the roulette decides, the game keeps score.
@@ -60,7 +60,7 @@ Each target dies by **fiber wire, Silverballer, any pistol, submachine gun, shot
 - 📸 **Photos from the game itself** — each target's face and each disguise, cut out, the weapons, and a view of each mission, taken in the game through Requiem's camera and shipped with the mod.
 - 🌍 **The game's own words** — names and clothes as the game says them, in its language; the rest in English, French, Spanish, Italian or Russian.
 - 📜 **History and streak** of the contracts played, the best Purist streak kept apart.
-- 💾 **Kept** until it is refused or drawn again, even once the game is closed.
+- ▶️ **Played in one go** — no restart, loading or saving in the pause menu during a contract (Requiem 0.1.8); each new session of the game starts on the sheet's home.
 - 🔄 **Updates itself** — a new version is offered on the sheet and installed from there.
 - 🪟 The sheet shows over the game, in a window or in fullscreen, and steps aside when the game is minimised.
 
@@ -72,7 +72,7 @@ The sheet's **Settings** choose the number of targets, the most complications, t
 
 ## Install
 
-1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B).
+1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B), from 0.1.8 the pause menu leaves out restart, load and save.
 2. Download the [latest release](../../releases/latest) of RouletteBM and unzip it into the game folder (`...\steamapps\common\Hitman Blood Money`): you get `Requiem\mods\RouletteBM.dll` and the `Requiem\mods\RouletteBM` folder.
 3. Start the game: **Roulette** is in the main menu.
 
