@@ -4,9 +4,9 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/version-0.1.2-d7141e?style=for-the-badge&labelColor=111113)
+![Version](https://img.shields.io/badge/version-0.1.3-d7141e?style=for-the-badge&labelColor=111113)
 ![Game](https://img.shields.io/badge/Hitman-Blood%20Money-d7141e?style=for-the-badge&labelColor=111113)
-![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%207-f2f2f2?style=for-the-badge&labelColor=111113)
+![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%208-f2f2f2?style=for-the-badge&labelColor=111113)
 
 **Random contracts for Hitman: Blood Money, as in the later games.**<br>
 A mission, its targets, how each one dies and what 47 wears: the roulette decides, the game keeps score.
@@ -39,7 +39,7 @@ A mission, its targets, how each one dies and what 47 wears: the roulette decide
 1. 🎰 **Draw** — pick a mode, then watch the roulette roll: the mission, then its targets, then how each one must die and what 47 must wear.
 2. 🎯 **Read it** — one to three people of the mission, named as the game names them, with their face; the mission's own targets come up among the others, with no preference. The sheet scores the difficulty and gives a code to share the contract.
 3. 🚀 **Accept** — the mission starts at once, without the game's briefing, behind Requiem's loading screen only. 47 brings exactly the contract's weapons (the Silverballer with its quietest silencer and nothing else).
-4. 👁️ **Play** — top right of the screen, each target is ticked off as he dies, or crossed out with how he really died. Instinct shows the contract's targets in red, not the mission's, and the game's own objectives are the contract's. **B** opens the sheet at any moment.
+4. 👁️ **Play** — top right of the screen, each target is ticked off as he dies, or crossed out with how he really died. Instinct shows the contract's targets in red, not the mission's, and the game's own objectives are the contract's. **B** opens the sheet at any moment, and once the contract is complete **Space** ends the mission (in one of the level's exits too), even with the level's own targets still alive; its statistics then lead straight back to the main menu.
 5. ❌ **Fail for real** — a target killed the wrong way ends the mission on the game's own failure screen, which says what went wrong.
 
 Each target dies by **fiber wire, Silverballer, any pistol, submachine gun, shotgun, assault rifle, sniper rifle, melee weapon, poison, an accident or the remote bomb**, in 47's suit or in clothes taken in the mission.
@@ -72,7 +72,7 @@ The sheet's **Settings** choose the number of targets, the most complications, t
 
 ## Install
 
-1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B), from 0.1.8 the pause menu leaves out restart, load and save.
+1. Install [Requiem](https://github.com/Stenda-Group/Requiem) 0.1.6 or later (SDK 5); from 0.1.7 the contract's targets are also red on the game's map (B), from 0.1.8 the pause menu leaves out restart, load and save, from 0.1.9 Space ends the mission once the contract is complete, and its statistics lead back to the main menu.
 2. Download the [latest release](../../releases/latest) of RouletteBM and unzip it into the game folder (`...\steamapps\common\Hitman Blood Money`): you get `Requiem\mods\RouletteBM.dll` and the `Requiem\mods\RouletteBM` folder.
 3. Start the game: **Roulette** is in the main menu.
 

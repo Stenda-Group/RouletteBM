@@ -145,6 +145,7 @@ namespace
         DWORD brokenAt = 0;          // when a rule broke for good (the mission fails a moment later)
         bool failSent = false;       // the mission was failed for it
         bool remembered = false;     // its end was written into the history
+        bool endAsked = false;       // the player ended the mission with the End key
     };
 
     const char* MethodName(Method method)
@@ -559,6 +560,11 @@ namespace
     void Impose();
     void FollowRules();
     void TakeBriefingKey();
+    void TakeEndKey();
+    void LeaveByExit();
+    bool g_endKey = false;                  // Space reserved: it ends the mission (TakeEndKey)
+    int g_atExit = 0;                       // the level's exit 47 stands in, contract complete (LeaveByExit)
+    bool g_menuAsked = false;               // the main menu after this mission's statistics
     void Remember(const char* result, const std::string& reason);
 
     // The tutorial (M00, Death of a Showman) and the campaign's ending (M13, Requiem) are no
@@ -726,6 +732,7 @@ namespace
         c.brokenAt = 0;
         c.failSent = false;
         c.remembered = false;
+        c.endAsked = false;
     }
 
     // Missions the draw may pick: known (recorded or written in the code), not left out.
@@ -1326,6 +1333,10 @@ namespace
 
     void OnMissionStart()
     {
+        if (g_menuAsked && g_api->version >= 8 && g_api->MainMenuAfterMission)
+            g_api->MainMenuAfterMission(0);
+        g_menuAsked = false;
+        g_atExit = 0;
         g_mission = CurrentMission();
         g_missionStart = GetTickCount();
         if (!g_mission.empty())
@@ -1362,6 +1373,7 @@ namespace
         g_missionStart = 0;
         g_contract.active = false;
         TakeBriefingKey();
+        TakeEndKey();
     }
 
     void OnFrame(float)
@@ -1491,6 +1503,8 @@ namespace
                                           [](const TargetRule& t) { return t.status == Status::Done; });
         FollowRules();
         TakeBriefingKey();
+        TakeEndKey();
+        LeaveByExit();
     }
 
     void OnActorDied(const RequiemActor* actor)
@@ -1738,7 +1752,8 @@ namespace
             float size;
             uint32_t colour;
             Icon icon;
-            float gap; // space above
+            float gap;       // space above
+            std::string key; // a key drawn framed before the text
         };
         const uint32_t white = REQUIEM_RGBA(247, 245, 240, 255), muted = REQUIEM_RGBA(184, 181, 178, 255);
         const uint32_t green = REQUIEM_RGBA(77, 209, 115, 255), red = REQUIEM_RGBA(235, 41, 36, 255);
@@ -1766,13 +1781,27 @@ namespace
         for (size_t i = 0; i < c.complications.size(); ++i)
             lines.push_back({ComplicationText(c.complications[i].what), 14.f, c.complications[i].broken ? red : white,
                              c.complications[i].broken ? FAILED : DONE, i == 0 ? 9.f : 3.f});
+        if (g_endKey)
+        {
+            static const char* const keys[5] = {"SPACE", "ESPACE", "ESPACIO", "SPAZIO",
+                                                "\xD0\x9F\xD0\xA0\xD0\x9E\xD0\x91\xD0\x95\xD0\x9B"};
+            static const char* const ends[5] = {"END THE MISSION", "TERMINER LA MISSION", "TERMINAR LA MISI\xC3\x93N",
+                                                "TERMINA LA MISSIONE", "\xD0\x97\xD0\x90\xD0\x92\xD0\x95\xD0\xA0\xD0\xA8\xD0\x98\xD0\xA2\xD0\xAC \xD0\x9C\xD0\x98\xD0\xA1\xD0\xA1\xD0\x98\xD0\xAE"};
+            // In one of the level's exits, as the game's own way out: leave by it.
+            static const char* const leaves[5] = {"LEAVE THE AREA", "QUITTER LA ZONE", "ABANDONAR LA ZONA",
+                                                  "LASCIA LA ZONA", "\xD0\x9F\xD0\x9E\xD0\x9A\xD0\x98\xD0\x9D\xD0\xA3\xD0\xA2\xD0\xAC \xD0\x97\xD0\x9E\xD0\x9D\xD0\xA3"};
+            lines.push_back({(g_atExit ? leaves : ends)[LanguageIndex()], 14.f, green, NONE, 11.f, keys[LanguageIndex()]});
+        }
 
         const float u = g_api->UiScale();
         const float icon = 13.f * u, pad = 12.f * u, indent = icon + 8.f * u;
         float width = 0.f, height = pad;
+        const float keyPad = 5.f * u, keyGap = 8.f * u;
+        auto keyWidth = [&](const Line& l)
+        { return l.key.empty() ? 0.f : g_api->TextWidth(l.key.c_str(), l.size * u, 0) + keyPad * 2.f + keyGap; };
         for (const Line& l : lines)
         {
-            width = std::max(width, g_api->TextWidth(l.text.c_str(), l.size * u, 0));
+            width = std::max(width, keyWidth(l) + g_api->TextWidth(l.text.c_str(), l.size * u, 0));
             height += l.gap * u + l.size * u * 1.15f;
         }
         width += indent + pad * 2.f;
@@ -1813,8 +1842,21 @@ namespace
                     }
                 }
             }
-            g_api->DrawString(x + u, y + u, l.text.c_str(), h, REQUIEM_RGBA(0, 0, 0, int(150 * alpha)), 0);
-            g_api->DrawString(x, y, l.text.c_str(), h, WithAlpha(l.colour, alpha), 0);
+            float tx = x;
+            if (!l.key.empty())
+            {
+                // The key in a frame, as the game shows its own.
+                const float kw = keyWidth(l) - keyGap, ky0 = y - 2.f * u, ky1 = y + h * 1.1f;
+                const uint32_t frame = WithAlpha(l.colour, alpha);
+                g_api->DrawLine(tx, ky0, tx + kw, ky0, frame, 1.5f * u);
+                g_api->DrawLine(tx, ky1, tx + kw, ky1, frame, 1.5f * u);
+                g_api->DrawLine(tx, ky0, tx, ky1, frame, 1.5f * u);
+                g_api->DrawLine(tx + kw, ky0, tx + kw, ky1, frame, 1.5f * u);
+                g_api->DrawString(tx + keyPad, y, l.key.c_str(), h, WithAlpha(white, alpha), 0);
+                tx += kw + keyGap;
+            }
+            g_api->DrawString(tx + u, y + u, l.text.c_str(), h, REQUIEM_RGBA(0, 0, 0, int(150 * alpha)), 0);
+            g_api->DrawString(tx, y, l.text.c_str(), h, WithAlpha(l.colour, alpha), 0);
             y += h * 1.15f;
         }
     }
@@ -2152,8 +2194,60 @@ namespace
         }
     }
 
+    // Space, once the contract is complete: the mission ends as won (version 8). The level's exit
+    // only opens once the mission's own targets are dead, and the contract's are often others:
+    // without it the player had to finish through Requiem's menu. Space (Julien's choice, it
+    // was End) is the game's own key too: it is taken only from then on.
+    constexpr int END_KEY = VK_SPACE;
+
+    bool EndOffered()
+    {
+        const Contract& c = g_contract;
+        return g_api->version >= 8 && g_api->CompleteMission && c.active && c.complete && !c.failSent && !c.endAsked &&
+               !c.remembered && g_api->InMission();
+    }
+
+    void TakeEndKey()
+    {
+        const bool want = EndOffered();
+        if (want == g_endKey)
+            return;
+        if (g_api->ReserveKey(END_KEY, want ? 1 : 0) || !want)
+        {
+            g_endKey = want;
+            g_api->Log("Space %s", want ? "ends the mission (contract complete)" : "given back to the game");
+        }
+    }
+
+    // The level's own exit, once the contract is complete: it stays shut while the level's own
+    // targets live (Julien could not leave "A New Life" by its gate). Standing in one of its
+    // exits (the level's own trigger box, as Requiem reads it), the HUD says Space leaves by it,
+    // as the game's way out would. Also: a contract complete is ended in the main menu once its
+    // statistics are read, never through the newspaper and the saving of the profile (Julien).
+    void LeaveByExit()
+    {
+        const bool v8 = g_api->version >= 8;
+        const int at = EndOffered() && v8 && g_api->HitmanAtExit ? g_api->HitmanAtExit() : 0;
+        if (at != g_atExit)
+        {
+            g_atExit = at;
+            g_api->Log(at ? "47 in the level's exit %d: Space leaves by it" : "47 out of the level's exits", at);
+        }
+        const Contract& c = g_contract;
+        if (!g_menuAsked && v8 && g_api->MainMenuAfterMission && c.active && c.complete && !c.failSent &&
+            g_api->InMission() && g_api->MainMenuAfterMission(1))
+            g_menuAsked = true;
+    }
+
     void OnKeyPressed(int vk)
     {
+        if (vk == END_KEY && g_endKey && EndOffered() && g_api->CompleteMission())
+        {
+            g_contract.endAsked = true;
+            g_api->Log("Space pressed%s: the mission completed for the contract", g_atExit ? " in the level's exit" : "");
+            TakeEndKey();
+            return;
+        }
         // B only opens: the sheet closes itself on B (SetCloseKey), and gives the game the front
         // back with B still down, which the game reads as a new press: not within half a second.
         if (vk == BRIEFING_KEY && g_briefingKey && !g_window.IsOpen() && g_window.SinceClosed() > 500)
