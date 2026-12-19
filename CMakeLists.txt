@@ -30,14 +30,25 @@ include(FetchContent)
 FetchContent_Declare(miniz URL https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip)
 FetchContent_MakeAvailable(miniz) # the amalgamated sources only: nothing to build of its own
 
-add_library(RouletteBM SHARED src/RouletteBM.cpp src/Window.cpp src/Update.cpp "${miniz_SOURCE_DIR}/miniz.c")
+# The Nexus Mods build never goes online: no update (src/UpdateOffline.cpp), and a missing WebView2
+# runtime is not downloaded: its page opens in the browser instead.
+option(ROULETTE_NEXUS "Build without anything that goes online (Nexus Mods)" OFF)
+if(ROULETTE_NEXUS)
+    add_library(RouletteBM SHARED src/RouletteBM.cpp src/Window.cpp src/UpdateOffline.cpp)
+    target_compile_definitions(RouletteBM PRIVATE ROULETTE_NEXUS)
+else()
+    add_library(RouletteBM SHARED src/RouletteBM.cpp src/Window.cpp src/Update.cpp "${miniz_SOURCE_DIR}/miniz.c")
+endif()
 set_source_files_properties("${miniz_SOURCE_DIR}/miniz.c" PROPERTIES COMPILE_OPTIONS "/W0")
 target_compile_definitions(RouletteBM PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
                            ROULETTE_VERSION="${ROULETTE_VERSION}")
 target_compile_options(RouletteBM PRIVATE /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/permissive-> $<$<COMPILE_LANGUAGE:CXX>:/W3>)
 target_include_directories(RouletteBM PRIVATE sdk sdk/webview2/include "${miniz_SOURCE_DIR}")
 target_link_libraries(RouletteBM PRIVATE "${CMAKE_SOURCE_DIR}/sdk/webview2/x86/WebView2LoaderStatic.lib"
-                      dcomp urlmon shell32 user32 ole32 advapi32 version winhttp bcrypt)
+                      dcomp shell32 user32 ole32 advapi32 version bcrypt)
+if(NOT ROULETTE_NEXUS)
+    target_link_libraries(RouletteBM PRIVATE urlmon winhttp)
+endif()
 
 install(TARGETS RouletteBM RUNTIME DESTINATION "${GAME_INSTALL_PATH}/Requiem/mods")
 # The sheet's page, beside the mod's own files (settings, contract, recordings).

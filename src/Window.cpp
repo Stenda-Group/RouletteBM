@@ -437,6 +437,12 @@ namespace
 
     bool InstallRuntime()
     {
+#ifdef ROULETTE_NEXUS
+        // The Nexus Mods build downloads nothing: Microsoft's page opens in the browser.
+        ShellExecuteW(nullptr, L"open", L"https://developer.microsoft.com/microsoft-edge/webview2/", nullptr, nullptr,
+                      SW_SHOWNORMAL);
+        return false;
+#else
         wchar_t temp[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, temp);
         const std::wstring setup = std::wstring(temp) + L"MicrosoftEdgeWebview2Setup.exe";
@@ -456,6 +462,7 @@ namespace
         CloseHandle(run.hProcess);
         DeleteFileW(setup.c_str());
         return RuntimePresent();
+#endif
     }
 
     bool CheckRuntime(const Window::Params& p)

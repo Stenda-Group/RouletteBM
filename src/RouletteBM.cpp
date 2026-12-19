@@ -2916,8 +2916,14 @@ REQUIEM_EXPORT int RequiemModLoad(const RequiemApi* api, RequiemModInfo* info, R
     params.message = SheetMessage;
     params.uiFolder = g_folder + L"\\ui";
     params.dataFolder = g_folder + L"\\webview";
+#ifdef ROULETTE_NEXUS
+    params.installQuestion = L"RouletteBM's sheet needs the Microsoft Edge WebView2 Runtime, which is missing.\n\n"
+                             L"Open Microsoft's download page?";
+    params.installFailed = L"Install the WebView2 Runtime from that page, then restart the game.";
+#else
     params.installQuestion = L"RouletteBM's sheet needs the Microsoft Edge WebView2 Runtime, which is missing.\n\nInstall it now?";
     params.installFailed = L"The WebView2 Runtime could not be installed: the roulette's sheet will not show.";
+#endif
     g_window.Start(std::move(params));
     if (g_settings.checkUpdates)
         Update::Check([] { g_window.Push(); });

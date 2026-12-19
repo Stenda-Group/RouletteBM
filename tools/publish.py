@@ -58,11 +58,12 @@ def api(method, url, body=None, data=None, content_type=None):
             return e.code, text
 
 
-def build_archive(version):
+def build_archive(version, nexus=False):
+    """nexus: the Nexus Mods copy (tools/build_nexus.cmd, build-nexus), which never goes online."""
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    out = dist / f"roulettebm-v{version}.zip"
-    files = {"Requiem/mods/RouletteBM.dll": ROOT / "build" / "RouletteBM.dll"}
+    out = dist / (f"roulettebm-v{version}-nexus.zip" if nexus else f"roulettebm-v{version}.zip")
+    files = {"Requiem/mods/RouletteBM.dll": ROOT / ("build-nexus" if nexus else "build") / "RouletteBM.dll"}
     for f in sorted((ROOT / "ui").rglob("*")):
         if f.is_file():
             files["Requiem/mods/RouletteBM/ui/" + f.relative_to(ROOT / "ui").as_posix()] = f
@@ -77,11 +78,18 @@ def build_archive(version):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--notes-file", required=True)
+    p.add_argument("--notes-file")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--nexus", action="store_true", help="only build the Nexus Mods archive")
     a = p.parse_args()
 
     version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    if a.nexus:
+        out = build_archive(version, nexus=True)
+        print(f"{out.name} ({out.stat().st_size // 1024} KB), SHA-256 {hashlib.sha256(out.read_bytes()).hexdigest()}")
+        return
+    if not a.notes_file:
+        p.error("--notes-file is required")
     tag = "v" + version
     notes = pathlib.Path(a.notes_file).read_text(encoding="utf-8")
     archive = build_archive(version)
