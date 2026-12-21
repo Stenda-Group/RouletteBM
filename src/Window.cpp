@@ -67,6 +67,8 @@ namespace
         HCURSOR cursor = LoadCursorW(nullptr, IDC_ARROW);
         RECT lastRect{};
         bool visible = false;
+        DWORD retakenAt = 0;       // the front taken back when it was empty (WM_TIMER)
+        bool retakeLogged = false;
         bool away = false;   // open, but the game is minimised or another program is in front
     };
 
@@ -95,7 +97,7 @@ namespace
     {
         const HWND game = Game(e);
         const HWND front = GetForegroundWindow();
-        const bool gameInFront = game && (front == game || front == e.hwnd);
+        const bool gameInFront = game && (front == game || front == e.hwnd || (!front && !e.away));
         const bool show = *e.open && gameInFront && !IsIconic(game);
         if (!show)
         {
@@ -199,8 +201,16 @@ namespace
         if (g_keepGameActive)
             RemoveMouse();
         ClipCursor(nullptr); // the game keeps the cursor inside its window
-        SetForegroundWindow(e.hwnd);
+        const BOOL front = SetForegroundWindow(e.hwnd);
         SetFocus(e.hwnd);
+        // what the opening gave: a sheet open but not in front looks like a frozen game
+        wchar_t type[64] = {};
+        const HWND now = GetForegroundWindow();
+        GetClassNameW(now, type, 64);
+        RouletteLog("the sheet takes the input (game window %p%s, in front: %s, front now: %ls%s, shown %s, %ldx%ld at %ld,%ld)",
+                    static_cast<void*>(game), g_keepGameActive ? ", kept active" : "", front ? "yes" : "REFUSED", type,
+                    now == e.hwnd ? " (the sheet)" : now == game ? " (the game)" : "", e.visible ? "yes" : "NO",
+                    e.lastRect.right - e.lastRect.left, e.lastRect.bottom - e.lastRect.top, e.lastRect.left, e.lastRect.top);
         if (e.controller)
             e.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     }
@@ -246,6 +256,7 @@ namespace
         if (*e.open == open)
             return;
         *e.open = open;
+        RouletteLog("the sheet %s%s", open ? "opens" : "closes", e.pageReady ? "" : " (page not ready yet)");
         e.away = false;
         LONG_PTR ex = GetWindowLongPtrW(e.hwnd, GWL_EXSTYLE);
         ex = open ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
@@ -348,7 +359,24 @@ namespace
             GetWindowThreadProcessId(front, &process);
             if (*e->open)
             {
-                if (!e->away && (process != GetCurrentProcessId() || (game && IsIconic(game))))
+                // No window in front at all (Windows sometimes leaves the front empty a few seconds
+                // after the sheet took it): nobody else took it, so the sheet takes it back instead
+                // of stepping aside, which left the game paused with nothing to click.
+                if (!front && !e->away && game && !IsIconic(game))
+                {
+                    const DWORD now = GetTickCount();
+                    if (now - e->retakenAt > 500)
+                    {
+                        e->retakenAt = now;
+                        const BOOL ok = SetForegroundWindow(e->hwnd);
+                        if (!e->retakeLogged)
+                        {
+                            e->retakeLogged = true;
+                            RouletteLog("no window in front: the sheet takes it back (%s)", ok ? "done" : "refused, retried");
+                        }
+                    }
+                }
+                else if (!e->away && (process != GetCurrentProcessId() || (game && IsIconic(game))))
                     Away(*e, true);
                 else if (e->away && game && !IsIconic(game) && (front == game || front == e->hwnd))
                     Away(*e, false);

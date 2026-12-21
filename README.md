@@ -4,7 +4,7 @@
 
 <br>
 
-![Version](https://img.shields.io/badge/version-0.1.3-d7141e?style=for-the-badge&labelColor=111113)
+![Version](https://img.shields.io/badge/version-0.1.4-d7141e?style=for-the-badge&labelColor=111113)
 ![Game](https://img.shields.io/badge/Hitman-Blood%20Money-d7141e?style=for-the-badge&labelColor=111113)
 ![Requiem](https://img.shields.io/badge/Requiem%20mod-SDK%208-f2f2f2?style=for-the-badge&labelColor=111113)
 
